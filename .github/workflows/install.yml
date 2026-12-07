@@ -170,7 +170,9 @@ jobs:
         run: |
           set -eu
           # 2>&1 because the warning is on stderr and this has to fail if it stops being emitted.
-          out=$(~/.datacore/bin/datacore worker add codex 2>&1)
+          # Select one family so the later default-profile check does not inherit an
+          # explicit selection of every Codex family, including the opt-in audit worker.
+          out=$(~/.datacore/bin/datacore worker add codex-worker 2>&1)
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q "not on PATH"
           printf '%s\n' "$out" | grep -q 'codex-worker@gpt-6-luna'
