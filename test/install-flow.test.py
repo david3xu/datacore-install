@@ -204,7 +204,7 @@ printf '%s\n' "$PWD" > "$snapshot"
         result = shell(
             INSTALL[gate_start:gate_end] + 'eval "$(startup_gate_functions)"\n' +
             "\n".join(function(name) for name in (
-                "point_current_at", "require_upgrade_startup_gate", "startup_failed", "start_stack",
+                "point_current_at", "require_startup_gate", "startup_failed", "start_stack",
             )) +
             f"\nINSTALL_ROOT={shell_path(root)}\nDATA_HOME={shell_path(data)}\n"
             f"PREVIOUS_DIR={shell_path(previous)}\nBUNDLE_DIR={shell_path(target)}\n"
@@ -233,11 +233,11 @@ printf '%s\n' "$PWD" > "$snapshot"
         self.assertEqual((current, last_good), ("candidate", "candidate"))
 
     def pack_bundle(self, target):
-        archive = self.home / "datacore-local-edition-arm64.tar.gz"
+        archive = target.parent / "datacore-local-edition-arm64.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             tar.add(target, arcname=target.name)
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
-        (self.home / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
+        (target.parent / "SHA256SUMS").write_text(f"{checksum}  {archive.name}\n")
 
     def installer_with_local_bundle(self):
         installer = INSTALL.rsplit('\nmain "$@"', 1)[0]
@@ -248,102 +248,111 @@ fetch() { cp "$HOME/${1##*/}" "$2"; }
 export DATA_HOME
 """
 
-    def test_legacy_upgrade_refuses_before_staging_or_calling_helper(self):
-        root = self.home / "install"
+    def test_callbackless_bundle_refuses_before_preparation_or_staging(self):
+        cases = (
+            ("fresh home", False, False, False),
+            ("current only", True, False, False),
+            ("last-good only", False, True, False),
+            ("running stack without either record", False, False, True),
+        )
+        for name, has_current, has_last_good, has_running_stack in cases:
+            for entry_point in ("main", "start_stack"):
+                with self.subTest(state=name, entry_point=entry_point):
+                    with tempfile.TemporaryDirectory(dir=self.home) as directory:
+                        self.assert_callbackless_bundle_refused(
+                            Path(directory), entry_point, has_current, has_last_good, has_running_stack,
+                        )
+
+    def assert_callbackless_bundle_refused(self, home, entry_point, has_current, has_last_good, has_running_stack):
+        root = home / "install"
         previous = root / "versions" / "datacore-local-edition-0.1.91"
-        previous.mkdir(parents=True)
-        (previous / ".env").touch()
         current = root / "current"
-        current.symlink_to(previous, target_is_directory=True)
         data = root / "data"
-        data.mkdir()
         last_good = data / ".last-good-bundle"
         running = data / "running-stack"
-        for record in (last_good, running):
-            record.write_text(f"{previous}\n")
+        has_previous = has_current or has_last_good or has_running_stack
+        if has_previous:
+            previous.mkdir(parents=True)
+            (previous / ".env").touch()
+            data.mkdir()
+        if has_current:
+            current.symlink_to(previous, target_is_directory=True)
+        if has_last_good:
+            last_good.write_text(f"{previous}\n")
+        if has_running_stack:
+            running.write_text(f"{previous}\n")
 
-        target = self.home / "datacore-local-edition-0.1.79"
+        target = home / "datacore-local-edition-0.1.79"
         target.mkdir()
-        helper = target / "update-datacore-local.sh"
-        helper.write_text("""#!/bin/sh
+        for name in ("install", "update", "start"):
+            helper = target / f"{name}-datacore-local.sh"
+            helper.write_text("""#!/bin/sh
 set -eu
 echo called >> "$HOME/helper-calls"
-test -d "$1" || exit 2
+mkdir -p "$DATA_HOME"
 printf '%s\n' "$PWD" > "$DATA_HOME/running-stack"
 printf '%s\n' "$PWD" > "$DATA_HOME/.last-good-bundle"
 """)
-        helper.chmod(0o755)
+            helper.chmod(0o755)
         self.pack_bundle(target)
 
         setup = self.installer_with_local_bundle() + """
 detect_platform() { :; }
 ensure_container_runtime() { touch "$HOME/runtime-preparation"; }
-ensure_bun() { :; }
+ensure_bun() { touch "$HOME/runtime-preparation"; }
 accept_eula() { :; }
 install_command() { :; }
 prepare_env() { :; }
 check_startup() { return 1; }
 lean_workers() { exit 98; }
 """
-        entry_points = {
-            "installer": 'main "$@"',
-            "start_stack": f"PREVIOUS_DIR={shlex.quote(str(previous))}\n"
-                           f"BUNDLE_DIR={shlex.quote(str(target))}\nstart_stack\n",
-        }
-        for entry_point, command in entry_points.items():
-            with self.subTest(entry_point=entry_point):
-                result = shell(setup + command, self.home)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("does not support the Startup callback", result.stderr)
-                self.assertIn("matching release tag (v0.1.79)", result.stderr)
-                self.assertEqual(current.readlink(), previous)
-                self.assertEqual(last_good.read_text(), f"{previous}\n")
-                self.assertEqual(running.read_text(), f"{previous}\n")
-                self.assertFalse((root / "versions" / target.name).exists())
-                self.assertFalse((self.home / "helper-calls").exists())
-                self.assertFalse((self.home / "runtime-preparation").exists())
+        command = 'main "$@"'
+        if entry_point == "start_stack":
+            prior = str(previous) if has_current else ""
+            command = f"PREVIOUS_DIR={shlex.quote(prior)}\nBUNDLE_DIR={shlex.quote(str(target))}\nstart_stack\n"
+        result = shell(setup + command, home)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("does not support the Startup callback", result.stderr)
+        self.assertIn("matching release tag (v0.1.79)", result.stderr)
+        self.assertFalse((home / "runtime-preparation").exists())
+        self.assertFalse((home / "helper-calls").exists())
+        self.assertEqual(root.exists(), has_previous)
+        self.assertEqual(list((root / "versions").glob("*")), [previous] if has_previous else [])
+        self.assertEqual(os.path.lexists(current), has_current)
+        if has_current:
+            self.assertEqual(current.readlink(), previous)
+        for marker, present in ((last_good, has_last_good), (running, has_running_stack)):
+            self.assertEqual(marker.exists(), present, marker.name)
+            if present:
+                self.assertEqual(marker.read_text(), f"{previous}\n")
 
-    def test_fresh_install_uses_the_startup_path_advertised_by_the_archive(self):
-        for supports_callback in (False, True):
-            with self.subTest(supports_callback=supports_callback):
-                version = "0.1.94" if supports_callback else "0.1.79"
-                target = self.home / f"datacore-local-edition-{version}"
-                target.mkdir()
-                update = target / "update-datacore-local.sh"
-                update_body = '#!/bin/sh\necho unexpected-update >> "$HOME/calls"\n'
-                if supports_callback:
-                    update_body += 'if [ "$#" -eq 1 ] && [ "$1" = "--supports-startup-gate" ]; then exit 0; fi\n'
-                update.write_text(update_body + "exit 98\n")
-                update.chmod(0o755)
-                install = target / "install-datacore-local.sh"
-                install.write_text("""#!/bin/sh
-set -eu
-if [ -n "${DATACORE_LOCAL_EDITION_STARTUP_GATE:-}" ]; then
-  test -f "$DATACORE_LOCAL_EDITION_STARTUP_GATE"
-  echo callback >> "$HOME/calls"
-  echo 'Startup checks passed' > "$DATACORE_STARTUP_GATE_LOG"
-else
-  test "$DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE" = 1
-  echo legacy-install >> "$HOME/calls"
-fi
+    def test_fresh_install_runs_the_advertised_startup_callback(self):
+        target = self.home / "datacore-local-edition-0.1.94"
+        target.mkdir()
+        update = target / "update-datacore-local.sh"
+        update.write_text("""#!/bin/sh
+if [ "$#" -eq 1 ] && [ "$1" = "--supports-startup-gate" ]; then exit 0; fi
+echo unexpected-update >> "$HOME/calls"
+exit 98
 """)
-                install.chmod(0o755)
-                self.pack_bundle(target)
+        update.chmod(0o755)
+        install = target / "install-datacore-local.sh"
+        install.write_text("""#!/bin/sh
+set -eu
+sh -eu "$DATACORE_LOCAL_EDITION_STARTUP_GATE"
+""")
+        install.chmod(0o755)
+        self.pack_bundle(target)
 
-                setup = self.installer_with_local_bundle() + f'INSTALL_ROOT="$HOME/install-{version}"\n'
-                result = shell(setup + """
-DATA_HOME="$INSTALL_ROOT/data"
-check_startup() { echo outer-check >> "$HOME/calls"; }
+        result = shell(self.installer_with_local_bundle() + """
+startup_gate_functions() { printf '%s\n' 'check_startup() { echo callback >> "$HOME/calls"; }'; }
 set_runtime_url() { :; }
 download_and_verify
 stage_bundle
 start_stack
 """, self.home)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                calls = self.home / "calls"
-                self.assertEqual(calls.read_text().splitlines(),
-                                 ["callback"] if supports_callback else ["legacy-install", "outer-check"])
-                calls.unlink()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["callback"])
 
     def test_mac_detection_reaches_login_helper_without_real_launchctl(self):
         bundle = self.home / "bundle"

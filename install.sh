@@ -323,15 +323,14 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
     grep -qF ' = "--supports-startup-gate"'; then
     TARGET_SUPPORTS_STARTUP_GATE=1
   fi
-  require_upgrade_startup_gate
+  require_startup_gate
 }
 
-require_upgrade_startup_gate() {
-  if [ "$TARGET_SUPPORTS_STARTUP_GATE" = 0 ] &&
-     { [ -n "$PREVIOUS_DIR" ] || [ -f "$DATA_HOME/.last-good-bundle" ]; }; then
+require_startup_gate() {
+  if [ "$TARGET_SUPPORTS_STARTUP_GATE" = 0 ]; then
     _target_name=${BUNDLE_DIR##*/}
     _target_release=${_target_name#datacore-local-edition-}
-    die "Cannot upgrade to $_target_name: the target bundle does not support the Startup callback." \
+    die "Cannot install $_target_name: the target bundle does not support the Startup callback." \
         "Use the installer from the matching release tag (v$_target_release)."
   fi
 }
@@ -541,7 +540,7 @@ startup_failed() {
 }
 
 start_stack() {
-  require_upgrade_startup_gate
+  require_startup_gate
   cd "$BUNDLE_DIR" || die "Could not enter the bundle at $BUNDLE_DIR."
   if [ -n "$PREVIOUS_DIR" ]; then
     _cmd=./update-datacore-local.sh; set -- "$PREVIOUS_DIR"
@@ -553,7 +552,7 @@ start_stack() {
 
   _log=$(mktemp "${TMPDIR:-/tmp}/datacore-start.XXXXXX") || die "Could not create a Startup log."
   _gate_log="$TMP/startup-gate.log"
-  if [ "$_cmd" != ./start-datacore-local.sh ] && [ "$TARGET_SUPPORTS_STARTUP_GATE" = 1 ]; then
+  if [ "$_cmd" != ./start-datacore-local.sh ]; then
     # The bundle runs this callback before publishing last-good or client config.
     # A failing check returns to its installer, which restores the previous stack.
     _gate_script="$TMP/startup-gate.sh"
@@ -574,9 +573,8 @@ RUN_STARTUP_GATE
     # Keep post-commit warnings, including instructions for superseded credentials.
     cat "$_stderr" >&2
   else
-    # A fresh legacy install has no stack to restore. Starting the already
-    # installed version also runs these checks here, since it writes no last-good.
-    if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 "$_cmd" "$@" >"$_log" 2>&1; then
+    # Check Startup here when restarting an installed bundle, which writes no last-good record.
+    if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh >"$_log" 2>&1; then
       startup_failed "$_log"
     fi
     if ! (check_startup) >"$_gate_log" 2>&1; then
