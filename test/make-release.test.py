@@ -61,6 +61,19 @@ class MakeReleaseGuardTests(unittest.TestCase):
             text=True,
         )
 
+    def test_runbook_version_matches_installer_pin(self):
+        runbook = (self.repo_copy / "RELEASING.md").read_text()
+        installer = (self.repo_copy / "install.sh").read_text()
+        assignment = next(line for line in runbook.splitlines() if line.startswith("VERSION="))
+        pin = next(line for line in installer.splitlines() if line.startswith('PINNED_RELEASE="'))
+
+        version = subprocess.check_output(
+            ["sh", "-c", assignment + '\nprintf "%s" "$VERSION"'],
+            cwd=self.repo_copy,
+            text=True,
+        )
+        self.assertEqual(version, pin.split('"')[1])
+
     def test_matching_versions_pass_guard(self):
         build_fake_archive(self.bundle_dir / "datacore-local-edition-amd64.tar.gz", "0.1.92")
         build_fake_archive(self.bundle_dir / "datacore-local-edition-arm64.tar.gz", "0.1.92")
