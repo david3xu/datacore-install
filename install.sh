@@ -80,6 +80,7 @@ SELF_DIR=""
 BUNDLE_DIR=""
 SUMS_FILE=""
 PREVIOUS_DIR=""
+TARGET_SUPPORTS_STARTUP_GATE=0
 WORKERS_SUMMARY="left as generated"
 CURL_RETRY_CHECKED=""
 CURL_RETRY_FLAGS=""
@@ -307,8 +308,6 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
     PREVIOUS_DIR=$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)
   fi
 
-  mkdir -p "$INSTALL_ROOT/versions"
-  tar -xzf "$TMP/$archive" -C "$INSTALL_ROOT/versions"
   # Take the bundle directory from the archive itself. Scanning versions/ and keeping the
   # lexically-last name picks the wrong install as soon as a second version is present — and
   # 0.1.9 sorts after 0.1.10 — so an upgrade, or a deliberate DATACORE_VERSION downgrade, would
@@ -316,6 +315,30 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
   _name=$(tar -tzf "$TMP/$archive" | sed -n 's|^\(datacore-local-edition-[^/]*\)/.*|\1|p' | head -1)
   [ -n "$_name" ] || die "The archive did not contain a bundle directory."
   BUNDLE_DIR="$INSTALL_ROOT/versions/$_name"
+
+  # The update wrapper advertises the callback shared by install and update.
+  # Read its flag from the verified archive. A legacy wrapper could run an
+  # update if invoked with a flag it does not recognize.
+  if tar -xOzf "$TMP/$archive" "$_name/update-datacore-local.sh" 2>/dev/null |
+    grep -qF ' = "--supports-startup-gate"'; then
+    TARGET_SUPPORTS_STARTUP_GATE=1
+  fi
+  require_upgrade_startup_gate
+}
+
+require_upgrade_startup_gate() {
+  if [ "$TARGET_SUPPORTS_STARTUP_GATE" = 0 ] &&
+     { [ -n "$PREVIOUS_DIR" ] || [ -f "$DATA_HOME/.last-good-bundle" ]; }; then
+    _target_name=${BUNDLE_DIR##*/}
+    _target_release=${_target_name#datacore-local-edition-}
+    die "Cannot upgrade to $_target_name: the target bundle does not support the Startup callback." \
+        "Use the installer from the matching release tag (v$_target_release)."
+  fi
+}
+
+stage_bundle() {
+  mkdir -p "$INSTALL_ROOT/versions"
+  tar -xzf "$TMP/$archive" -C "$INSTALL_ROOT/versions"
   [ -d "$BUNDLE_DIR" ] || die "The archive did not unpack to $BUNDLE_DIR."
 
   point_current_at "$BUNDLE_DIR"
@@ -518,6 +541,7 @@ startup_failed() {
 }
 
 start_stack() {
+  require_upgrade_startup_gate
   cd "$BUNDLE_DIR" || die "Could not enter the bundle at $BUNDLE_DIR."
   if [ -n "$PREVIOUS_DIR" ]; then
     _cmd=./update-datacore-local.sh; set -- "$PREVIOUS_DIR"
@@ -529,7 +553,7 @@ start_stack() {
 
   _log=$(mktemp "${TMPDIR:-/tmp}/datacore-start.XXXXXX") || die "Could not create a Startup log."
   _gate_log="$TMP/startup-gate.log"
-  if [ "$_cmd" != ./start-datacore-local.sh ] && ./update-datacore-local.sh --supports-startup-gate >/dev/null 2>&1; then
+  if [ "$_cmd" != ./start-datacore-local.sh ] && [ "$TARGET_SUPPORTS_STARTUP_GATE" = 1 ]; then
     # The bundle runs this callback before publishing last-good or client config.
     # A failing check returns to its installer, which restores the previous stack.
     _gate_script="$TMP/startup-gate.sh"
@@ -550,8 +574,8 @@ RUN_STARTUP_GATE
     # Keep post-commit warnings, including instructions for superseded credentials.
     cat "$_stderr" >&2
   else
-    # Older release bundles have no Startup callback. Re-starting the already
-    # installed version also runs the checks here, since it writes no last-good.
+    # A fresh legacy install has no stack to restore. Starting the already
+    # installed version also runs these checks here, since it writes no last-good.
     if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 "$_cmd" "$@" >"$_log" 2>&1; then
       startup_failed "$_log"
     fi
@@ -1187,8 +1211,10 @@ EOF
 
 main() {
   say ""; say "${B}Installing Datacore${R}"
-  step "Checking your machine";      detect_platform; ensure_container_runtime; ensure_bun
+  step "Checking your machine";      detect_platform
   step "Downloading";                download_and_verify
+  step "Preparing the runtime";     ensure_container_runtime; ensure_bun
+  step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
   step "Installing the command";     install_command
   step "Configuring";                prepare_env
