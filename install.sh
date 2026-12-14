@@ -502,11 +502,24 @@ WS_COPIES
   ok "configuration prepared (nothing for you to edit)"
 }
 
-start_stack() {
-  cd "$BUNDLE_DIR"
+startup_failed() {
+  _failed_log=$1
   if [ -n "$PREVIOUS_DIR" ]; then
-    # The bundle's own upgrade path: start this version's .env from its template, inherit the
-    # previous install's secrets and generated state, install, then relabel client config.
+    # The transactional helper reports its stack rollback result. Restore the
+    # outer link even if the helper failed before entering its transaction.
+    if [ "$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)" != "$PREVIOUS_DIR" ]; then
+      point_current_at "$PREVIOUS_DIR"
+    fi
+    die "The upgrade failed. The current link points to $(basename "$PREVIOUS_DIR")." "$(tail -12 "$_failed_log")" \
+      "Full output: $_failed_log"
+  fi
+  die "Datacore failed to start." "$(tail -12 "$_failed_log")" \
+    "Full output: $_failed_log" "Diagnose: $BIN_DIR/datacore doctor"
+}
+
+start_stack() {
+  cd "$BUNDLE_DIR" || die "Could not enter the bundle at $BUNDLE_DIR."
+  if [ -n "$PREVIOUS_DIR" ]; then
     _cmd=./update-datacore-local.sh; set -- "$PREVIOUS_DIR"
   elif [ -f "$DATA_HOME/.last-good-bundle" ]; then
     _cmd=./start-datacore-local.sh; set --
@@ -514,40 +527,42 @@ start_stack() {
     _cmd=./install-datacore-local.sh; set --
   fi
 
-  # Two things about this call. The bundle's doctor gate fails when the claude or codex CLI is
-  # merely absent, but worker families are opt-in, so skip that gate and apply our own below —
-  # a real inconsistency still stops the install. And keep the output: "run doctor.sh" is useless
-  # advice when the reason is already on screen, and doctor cannot explain a failure that happened
-  # while loading images.
-  _log="${TMPDIR:-/tmp}/datacore-start.$$.log"
-  if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 "$_cmd" "$@" >"$_log" 2>&1; then
-    # An upgrade that cannot start must not leave `current` pointing at the new version: put the
-    # pointer back so `datacore start` and the login agent keep using the install that worked.
-    if [ -n "$PREVIOUS_DIR" ]; then
-      point_current_at "$PREVIOUS_DIR"
-      die "The upgrade failed; rolled back to $(basename "$PREVIOUS_DIR")." "$(tail -12 "$_log")
-
-Full output: $_log
-The previous version is still installed. Start it with: datacore start"
+  _log=$(mktemp "${TMPDIR:-/tmp}/datacore-start.XXXXXX") || die "Could not create a Startup log."
+  _gate_log="$TMP/startup-gate.log"
+  if [ "$_cmd" != ./start-datacore-local.sh ] && ./update-datacore-local.sh --supports-startup-gate >/dev/null 2>&1; then
+    # The bundle runs this callback before publishing last-good or client config.
+    # A failing check returns to its installer, which restores the previous stack.
+    _gate_script="$TMP/startup-gate.sh"
+    startup_gate_functions >"$_gate_script"
+    cat >>"$_gate_script" <<'RUN_STARTUP_GATE'
+B='' D='' R=''
+BUNDLE_DIR=$PWD
+BIN_DIR=$DATACORE_STARTUP_BIN_DIR
+check_startup >"$DATACORE_STARTUP_GATE_LOG" 2>&1
+RUN_STARTUP_GATE
+    _stderr="$TMP/startup-helper.stderr"
+    if ! DATACORE_LOCAL_EDITION_STARTUP_GATE="$_gate_script" DATACORE_STARTUP_BIN_DIR="$BIN_DIR" \
+      DATACORE_STARTUP_GATE_LOG="$_gate_log" "$_cmd" "$@" >"$_log" 2>"$_stderr"; then
+      if [ -f "$_gate_log" ]; then cat "$_gate_log" >&2; fi
+      cat "$_stderr" >>"$_log"
+      startup_failed "$_log"
     fi
-    die "Datacore failed to start." "$(tail -12 "$_log")
-
-Full output: $_log
-Diagnose:    $BIN_DIR/datacore doctor"
+    # Keep post-commit warnings, including instructions for superseded credentials.
+    cat "$_stderr" >&2
+  else
+    # Older release bundles have no Startup callback. Re-starting the already
+    # installed version also runs the checks here, since it writes no last-good.
+    if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 "$_cmd" "$@" >"$_log" 2>&1; then
+      startup_failed "$_log"
+    fi
+    if ! (check_startup) >"$_gate_log" 2>&1; then
+      cat "$_gate_log" >>"$_log"
+      startup_failed "$_log"
+    fi
   fi
+  cat "$_gate_log"
   rm -f "$_log"
-
-  port=$(grep '^DATACORE_HTTP_PORT=' .env | cut -d= -f2)
-  RUNTIME_URL="http://127.0.0.1:${port:-53123}"
-  i=0
-  while [ $i -lt 60 ]; do
-    curl -fsS -m 3 "$RUNTIME_URL/health" >/dev/null 2>&1 && break
-    i=$((i + 1)); sleep 1
-  done
-  [ $i -lt 60 ] || die "Datacore started but never reported healthy." "Run: $BIN_DIR/datacore doctor"
-  ok "runtime answers at $RUNTIME_URL"
-  assert_runtime_is_ours "$port"
-  gate_on_doctor
+  set_runtime_url
 }
 
 # ---------------------------------------------------------------- 5b. trim the worker registry
@@ -775,6 +790,24 @@ Re-run:      $BIN_DIR/datacore doctor"
     warn "doctor: $_warned — run: datacore doctor"
   fi
 }
+set_runtime_url() {
+  port=$(grep '^DATACORE_HTTP_PORT=' .env | head -1 | cut -d= -f2)
+  RUNTIME_URL="http://127.0.0.1:${port:-53123}"
+}
+
+check_startup() {
+  set_runtime_url
+  i=0
+  while [ "$i" -lt 60 ]; do
+    curl -fsS -m 3 "$RUNTIME_URL/health" >/dev/null 2>&1 && break
+    i=$((i + 1)); sleep 1
+  done
+  [ "$i" -lt 60 ] || die "Datacore started but never reported healthy." "Run: $BIN_DIR/datacore doctor"
+  ok "runtime answers at $RUNTIME_URL"
+  assert_runtime_is_ours "$port"
+  gate_on_doctor
+}
+
 STARTUP_GATE_FUNCTIONS
 }
 
