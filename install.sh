@@ -25,7 +25,7 @@ set -eu
 # software, and nothing recorded which. An installer fetched at a tag now installs the
 # bundle from that same tag, so a command that worked once works the same way forever.
 # Release tooling rewrites this line; `latest` remains available on request.
-PINNED_RELEASE="v0.1.93"
+PINNED_RELEASE="v0.1.94"
 VERSION="${DATACORE_VERSION:-$PINNED_RELEASE}"
 RELEASE_BASE="${DATACORE_RELEASE_BASE:-https://github.com/david3xu/datacore-install/releases}"
 INSTALL_ROOT="${DATACORE_INSTALL_ROOT:-$HOME/.datacore}"
@@ -80,6 +80,7 @@ SELF_DIR=""
 BUNDLE_DIR=""
 SUMS_FILE=""
 PREVIOUS_DIR=""
+TARGET_SUPPORTS_STARTUP_GATE=0
 WORKERS_SUMMARY="left as generated"
 CURL_RETRY_CHECKED=""
 CURL_RETRY_FLAGS=""
@@ -92,16 +93,6 @@ PROJECTS_SUMMARY="not configured"
 
 if [ -t 1 ]; then B=$(printf '\033[1m'); D=$(printf '\033[2m'); R=$(printf '\033[0m'); else B=''; D=''; R=''; fi
 say()  { printf '%s\n' "$*"; }
-ok()   { printf '  %s✓%s %s\n' "$B" "$R" "$*"; }
-info() { printf '  %s·%s %s\n' "$D" "$R" "$*"; }
-warn() { printf '  %s!%s %s\n' "$B" "$R" "$*"; }
-die()  {
-  printf '\n%sInstall stopped.%s %s\n\n' "$B" "$R" "$1" >&2
-  shift
-  while [ $# -gt 0 ]; do printf '%s\n' "$1" >&2; shift; done
-  printf '\n' >&2
-  exit 1
-}
 step() { printf '\n%s%s%s\n' "$B" "$*" "$R"; }
 
 # ---------------------------------------------------------------- 1. platform
@@ -132,17 +123,6 @@ docker_install_hint() {
 }
 
 # "macos/arm64" describes this machine. It does not describe where the containers go: on macOS
-# every container lives in a Linux VM, and colima can run several profiles at once, each with its
-# own Datacore and its own forwarded host ports. Name the one being installed into, so landing in
-# the wrong VM is visible on the first screen instead of surfacing later as an auth failure.
-container_host_desc() {
-  _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
-  _chd_os=$(docker info --format '{{.OperatingSystem}}/{{.Architecture}}' 2>/dev/null) || _chd_os=""
-  if [ -n "$_chd_ctx" ] && [ -n "$_chd_os" ]; then printf "'%s' (%s)" "$_chd_ctx" "$_chd_os"
-  elif [ -n "$_chd_os" ]; then printf '%s' "$_chd_os"
-  else printf 'unknown'; fi
-}
-
 report_container_host() {
   _rch=$(container_host_desc)
   [ "$_rch" = unknown ] || ok "containers run in $_rch"
@@ -328,8 +308,6 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
     PREVIOUS_DIR=$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)
   fi
 
-  mkdir -p "$INSTALL_ROOT/versions"
-  tar -xzf "$TMP/$archive" -C "$INSTALL_ROOT/versions"
   # Take the bundle directory from the archive itself. Scanning versions/ and keeping the
   # lexically-last name picks the wrong install as soon as a second version is present — and
   # 0.1.9 sorts after 0.1.10 — so an upgrade, or a deliberate DATACORE_VERSION downgrade, would
@@ -337,6 +315,29 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
   _name=$(tar -tzf "$TMP/$archive" | sed -n 's|^\(datacore-local-edition-[^/]*\)/.*|\1|p' | head -1)
   [ -n "$_name" ] || die "The archive did not contain a bundle directory."
   BUNDLE_DIR="$INSTALL_ROOT/versions/$_name"
+
+  # The update wrapper advertises the callback shared by install and update.
+  # Read its flag from the verified archive. A legacy wrapper could run an
+  # update if invoked with a flag it does not recognize.
+  if tar -xOzf "$TMP/$archive" "$_name/update-datacore-local.sh" 2>/dev/null |
+    grep -qF ' = "--supports-startup-gate"'; then
+    TARGET_SUPPORTS_STARTUP_GATE=1
+  fi
+  require_startup_gate
+}
+
+require_startup_gate() {
+  if [ "$TARGET_SUPPORTS_STARTUP_GATE" = 0 ]; then
+    _target_name=${BUNDLE_DIR##*/}
+    _target_release=${_target_name#datacore-local-edition-}
+    die "Cannot install $_target_name: the target bundle does not support the Startup callback." \
+        "Use the installer from the matching release tag (v$_target_release)."
+  fi
+}
+
+stage_bundle() {
+  mkdir -p "$INSTALL_ROOT/versions"
+  tar -xzf "$TMP/$archive" -C "$INSTALL_ROOT/versions"
   [ -d "$BUNDLE_DIR" ] || die "The archive did not unpack to $BUNDLE_DIR."
 
   point_current_at "$BUNDLE_DIR"
@@ -523,11 +524,25 @@ WS_COPIES
   ok "configuration prepared (nothing for you to edit)"
 }
 
-start_stack() {
-  cd "$BUNDLE_DIR"
+startup_failed() {
+  _failed_log=$1
   if [ -n "$PREVIOUS_DIR" ]; then
-    # The bundle's own upgrade path: start this version's .env from its template, inherit the
-    # previous install's secrets and generated state, install, then relabel client config.
+    # The transactional helper reports its stack rollback result. Restore the
+    # outer link even if the helper failed before entering its transaction.
+    if [ "$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)" != "$PREVIOUS_DIR" ]; then
+      point_current_at "$PREVIOUS_DIR"
+    fi
+    die "The upgrade failed. The current link points to $(basename "$PREVIOUS_DIR")." "$(tail -12 "$_failed_log")" \
+      "Full output: $_failed_log"
+  fi
+  die "Datacore failed to start." "$(tail -12 "$_failed_log")" \
+    "Full output: $_failed_log" "Diagnose: $BIN_DIR/datacore doctor"
+}
+
+start_stack() {
+  require_startup_gate
+  cd "$BUNDLE_DIR" || die "Could not enter the bundle at $BUNDLE_DIR."
+  if [ -n "$PREVIOUS_DIR" ]; then
     _cmd=./update-datacore-local.sh; set -- "$PREVIOUS_DIR"
   elif [ -f "$DATA_HOME/.last-good-bundle" ]; then
     _cmd=./start-datacore-local.sh; set --
@@ -535,40 +550,112 @@ start_stack() {
     _cmd=./install-datacore-local.sh; set --
   fi
 
-  # Two things about this call. The bundle's doctor gate fails when the claude or codex CLI is
-  # merely absent, but worker families are opt-in, so skip that gate and apply our own below —
-  # a real inconsistency still stops the install. And keep the output: "run doctor.sh" is useless
-  # advice when the reason is already on screen, and doctor cannot explain a failure that happened
-  # while loading images.
-  _log="${TMPDIR:-/tmp}/datacore-start.$$.log"
-  if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 "$_cmd" "$@" >"$_log" 2>&1; then
-    # An upgrade that cannot start must not leave `current` pointing at the new version: put the
-    # pointer back so `datacore start` and the login agent keep using the install that worked.
-    if [ -n "$PREVIOUS_DIR" ]; then
-      point_current_at "$PREVIOUS_DIR"
-      die "The upgrade failed; rolled back to $(basename "$PREVIOUS_DIR")." "$(tail -12 "$_log")
-
-Full output: $_log
-The previous version is still installed. Start it with: datacore start"
+  _log=$(mktemp "${TMPDIR:-/tmp}/datacore-start.XXXXXX") || die "Could not create a Startup log."
+  _gate_log="$TMP/startup-gate.log"
+  if [ "$_cmd" != ./start-datacore-local.sh ]; then
+    # The bundle runs this callback before publishing last-good or client config.
+    # A failing check returns to its installer, which restores the previous stack.
+    _gate_script="$TMP/startup-gate.sh"
+    startup_gate_functions >"$_gate_script"
+    cat >>"$_gate_script" <<'RUN_STARTUP_GATE'
+B='' D='' R=''
+BUNDLE_DIR=$PWD
+BIN_DIR=$DATACORE_STARTUP_BIN_DIR
+check_startup >"$DATACORE_STARTUP_GATE_LOG" 2>&1
+RUN_STARTUP_GATE
+    _stderr="$TMP/startup-helper.stderr"
+    if ! DATACORE_LOCAL_EDITION_STARTUP_GATE="$_gate_script" DATACORE_STARTUP_BIN_DIR="$BIN_DIR" \
+      DATACORE_STARTUP_GATE_LOG="$_gate_log" "$_cmd" "$@" >"$_log" 2>"$_stderr"; then
+      if [ -f "$_gate_log" ]; then cat "$_gate_log" >&2; fi
+      cat "$_stderr" >>"$_log"
+      startup_failed "$_log"
     fi
-    die "Datacore failed to start." "$(tail -12 "$_log")
-
-Full output: $_log
-Diagnose:    $BIN_DIR/datacore doctor"
+    # Keep post-commit warnings, including instructions for superseded credentials.
+    cat "$_stderr" >&2
+  else
+    # Check Startup here when restarting an installed bundle, which writes no last-good record.
+    if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh >"$_log" 2>&1; then
+      startup_failed "$_log"
+    fi
+    if ! (check_startup) >"$_gate_log" 2>&1; then
+      cat "$_gate_log" >>"$_log"
+      startup_failed "$_log"
+    fi
   fi
+  cat "$_gate_log"
   rm -f "$_log"
+  set_runtime_url
+}
 
-  port=$(grep '^DATACORE_HTTP_PORT=' .env | cut -d= -f2)
-  RUNTIME_URL="http://127.0.0.1:${port:-53123}"
-  i=0
-  while [ $i -lt 60 ]; do
-    curl -fsS -m 3 "$RUNTIME_URL/health" >/dev/null 2>&1 && break
-    i=$((i + 1)); sleep 1
-  done
-  [ $i -lt 60 ] || die "Datacore started but never reported healthy." "Run: $BIN_DIR/datacore doctor"
-  ok "runtime answers at $RUNTIME_URL"
-  assert_runtime_is_ours "$port"
-  gate_on_doctor
+# ---------------------------------------------------------------- 5b. trim the worker registry
+#
+# The bundle writes its worker registry as the full cartesian product of worker CLI x model alias x
+# role: 29 entries, every one with a live token, on a machine that may have none of those CLIs
+# installed. Fourteen of them are for a CLI the bundle's own catalogue flags as outside the default
+# profile. That is not a configuration anybody chose, and it is the first thing a new user sees when
+# they ask what workers they have.
+#
+# `datacore worker prune` keeps one worker per default-profile family, for the CLIs actually
+# installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
+# add` can enable any of them later without minting anything.
+lean_workers() {
+  _w="$BIN_DIR/lib/worker.sh"
+  if [ ! -f "$_w" ]; then
+    die "The worker helper is missing at $_w. Re-run the installer to restore it."
+  fi
+  if ! _out=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" prune 2>&1); then
+    die "Could not apply your worker choices. The install is not ready." "$_out" \
+      "Fix the reported problem, then run the installer again."
+  fi
+  printf '%s\n' "$_out"
+  # Executor profiles are what the Coordinator dispatches from, and they used to be written only
+  # as a side effect of enabling a worker through this helper. An install whose registry came
+  # from the bundle's generator produced none, so the Coordinator silently fell back to the
+  # example list in the image and workers outside it were undispatchable. Sync unconditionally:
+  # it is idempotent, and it makes the profiles agree with the registry however the registry
+  # was produced. A failure must stop the install: unsynced profiles may route to other workers.
+  if ! _sync=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" sync 2>&1); then
+    die "Could not sync the worker configuration. The install is not ready." "$_sync" \
+      "Fix the reported problem, then run the installer again."
+  fi
+  [ -z "$_sync" ] || printf '%s\n' "$_sync"
+  _n=$(printf '%s\n' "$_out" | sed -n 's/^  \([0-9]\{1,\}\) worker(s) enabled.*/\1/p' | tail -1)
+  if [ "${_n:-0}" = 0 ]; then
+    if command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 \
+       || command -v agy >/dev/null 2>&1 || command -v muse >/dev/null 2>&1; then
+      WORKERS_SUMMARY="none enabled — run: datacore worker add <name>"
+    else
+      WORKERS_SUMMARY="none — no worker CLI installed (claude, codex, agy, muse)"
+    fi
+  else
+    WORKERS_SUMMARY="$_n enabled"
+  fi
+}
+
+# Keep the Startup functions together so the streamed installer can also pass
+# them to a bundle as a standalone shell gate.
+startup_gate_functions() {
+  cat <<'STARTUP_GATE_FUNCTIONS'
+ok()   { printf '  %s✓%s %s\n' "$B" "$R" "$*"; }
+info() { printf '  %s·%s %s\n' "$D" "$R" "$*"; }
+warn() { printf '  %s!%s %s\n' "$B" "$R" "$*"; }
+die()  {
+  printf '\n%sInstall stopped.%s %s\n\n' "$B" "$R" "$1" >&2
+  shift
+  while [ $# -gt 0 ]; do printf '%s\n' "$1" >&2; shift; done
+  printf '\n' >&2
+  exit 1
+}
+
+# every container lives in a Linux VM, and colima can run several profiles at once, each with its
+# own Datacore and its own forwarded host ports. Name the one being installed into, so landing in
+# the wrong VM is visible on the first screen instead of surfacing later as an auth failure.
+container_host_desc() {
+  _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
+  _chd_os=$(docker info --format '{{.OperatingSystem}}/{{.Architecture}}' 2>/dev/null) || _chd_os=""
+  if [ -n "$_chd_ctx" ] && [ -n "$_chd_os" ]; then printf "'%s' (%s)" "$_chd_ctx" "$_chd_os"
+  elif [ -n "$_chd_os" ]; then printf '%s' "$_chd_os"
+  else printf 'unknown'; fi
 }
 
 # Who else is listening on this port, in the words of whatever tool the machine has.
@@ -675,51 +762,6 @@ runtime_port_diagnosis() {
   printf '    then: %s/datacore start\n' "$BIN_DIR"
 }
 
-# ---------------------------------------------------------------- 5b. trim the worker registry
-#
-# The bundle writes its worker registry as the full cartesian product of worker CLI x model alias x
-# role: 29 entries, every one with a live token, on a machine that may have none of those CLIs
-# installed. Fourteen of them are for a CLI the bundle's own catalogue flags as outside the default
-# profile. That is not a configuration anybody chose, and it is the first thing a new user sees when
-# they ask what workers they have.
-#
-# `datacore worker prune` keeps one worker per default-profile family, for the CLIs actually
-# installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
-# add` can enable any of them later without minting anything.
-lean_workers() {
-  _w="$BIN_DIR/lib/worker.sh"
-  if [ ! -f "$_w" ]; then
-    die "The worker helper is missing at $_w. Re-run the installer to restore it."
-  fi
-  if ! _out=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" prune 2>&1); then
-    die "Could not apply your worker choices. The install is not ready." "$_out" \
-      "Fix the reported problem, then run the installer again."
-  fi
-  printf '%s\n' "$_out"
-  # Executor profiles are what the Coordinator dispatches from, and they used to be written only
-  # as a side effect of enabling a worker through this helper. An install whose registry came
-  # from the bundle's generator produced none, so the Coordinator silently fell back to the
-  # example list in the image and workers outside it were undispatchable. Sync unconditionally:
-  # it is idempotent, and it makes the profiles agree with the registry however the registry
-  # was produced. A failure must stop the install: unsynced profiles may route to other workers.
-  if ! _sync=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" sync 2>&1); then
-    die "Could not sync the worker configuration. The install is not ready." "$_sync" \
-      "Fix the reported problem, then run the installer again."
-  fi
-  [ -z "$_sync" ] || printf '%s\n' "$_sync"
-  _n=$(printf '%s\n' "$_out" | sed -n 's/^  \([0-9]\{1,\}\) worker(s) enabled.*/\1/p' | tail -1)
-  if [ "${_n:-0}" = 0 ]; then
-    if command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 \
-       || command -v agy >/dev/null 2>&1 || command -v muse >/dev/null 2>&1; then
-      WORKERS_SUMMARY="none enabled — run: datacore worker add <name>"
-    else
-      WORKERS_SUMMARY="none — no worker CLI installed (claude, codex, agy, muse)"
-    fi
-  else
-    WORKERS_SUMMARY="$_n enabled"
-  fi
-}
-
 # A crash, an empty report, or a truncated report is a failed health check too. Kept as a
 # standalone function so CI validates its doctor output with the same rule as the installer.
 doctor_report_ok() {
@@ -770,6 +812,28 @@ Re-run:      $BIN_DIR/datacore doctor"
     warn "doctor: $_warned — run: datacore doctor"
   fi
 }
+set_runtime_url() {
+  port=$(grep '^DATACORE_HTTP_PORT=' .env | head -1 | cut -d= -f2)
+  RUNTIME_URL="http://127.0.0.1:${port:-53123}"
+}
+
+check_startup() {
+  set_runtime_url
+  i=0
+  while [ "$i" -lt 60 ]; do
+    curl -fsS -m 3 "$RUNTIME_URL/health" >/dev/null 2>&1 && break
+    i=$((i + 1)); sleep 1
+  done
+  [ "$i" -lt 60 ] || die "Datacore started but never reported healthy." "Run: $BIN_DIR/datacore doctor"
+  ok "runtime answers at $RUNTIME_URL"
+  assert_runtime_is_ours "$port"
+  gate_on_doctor
+}
+
+STARTUP_GATE_FUNCTIONS
+}
+
+eval "$(startup_gate_functions)"
 
 # ---------------------------------------------------------------- 6. register AI clients
 
@@ -1145,8 +1209,10 @@ EOF
 
 main() {
   say ""; say "${B}Installing Datacore${R}"
-  step "Checking your machine";      detect_platform; ensure_container_runtime; ensure_bun
+  step "Checking your machine";      detect_platform
   step "Downloading";                download_and_verify
+  step "Preparing the runtime";     ensure_container_runtime; ensure_bun
+  step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
   step "Installing the command";     install_command
   step "Configuring";                prepare_env
