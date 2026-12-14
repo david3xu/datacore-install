@@ -92,16 +92,6 @@ PROJECTS_SUMMARY="not configured"
 
 if [ -t 1 ]; then B=$(printf '\033[1m'); D=$(printf '\033[2m'); R=$(printf '\033[0m'); else B=''; D=''; R=''; fi
 say()  { printf '%s\n' "$*"; }
-ok()   { printf '  %s✓%s %s\n' "$B" "$R" "$*"; }
-info() { printf '  %s·%s %s\n' "$D" "$R" "$*"; }
-warn() { printf '  %s!%s %s\n' "$B" "$R" "$*"; }
-die()  {
-  printf '\n%sInstall stopped.%s %s\n\n' "$B" "$R" "$1" >&2
-  shift
-  while [ $# -gt 0 ]; do printf '%s\n' "$1" >&2; shift; done
-  printf '\n' >&2
-  exit 1
-}
 step() { printf '\n%s%s%s\n' "$B" "$*" "$R"; }
 
 # ---------------------------------------------------------------- 1. platform
@@ -132,17 +122,6 @@ docker_install_hint() {
 }
 
 # "macos/arm64" describes this machine. It does not describe where the containers go: on macOS
-# every container lives in a Linux VM, and colima can run several profiles at once, each with its
-# own Datacore and its own forwarded host ports. Name the one being installed into, so landing in
-# the wrong VM is visible on the first screen instead of surfacing later as an auth failure.
-container_host_desc() {
-  _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
-  _chd_os=$(docker info --format '{{.OperatingSystem}}/{{.Architecture}}' 2>/dev/null) || _chd_os=""
-  if [ -n "$_chd_ctx" ] && [ -n "$_chd_os" ]; then printf "'%s' (%s)" "$_chd_ctx" "$_chd_os"
-  elif [ -n "$_chd_os" ]; then printf '%s' "$_chd_os"
-  else printf 'unknown'; fi
-}
-
 report_container_host() {
   _rch=$(container_host_desc)
   [ "$_rch" = unknown ] || ok "containers run in $_rch"
@@ -571,6 +550,77 @@ Diagnose:    $BIN_DIR/datacore doctor"
   gate_on_doctor
 }
 
+# ---------------------------------------------------------------- 5b. trim the worker registry
+#
+# The bundle writes its worker registry as the full cartesian product of worker CLI x model alias x
+# role: 29 entries, every one with a live token, on a machine that may have none of those CLIs
+# installed. Fourteen of them are for a CLI the bundle's own catalogue flags as outside the default
+# profile. That is not a configuration anybody chose, and it is the first thing a new user sees when
+# they ask what workers they have.
+#
+# `datacore worker prune` keeps one worker per default-profile family, for the CLIs actually
+# installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
+# add` can enable any of them later without minting anything.
+lean_workers() {
+  _w="$BIN_DIR/lib/worker.sh"
+  if [ ! -f "$_w" ]; then
+    die "The worker helper is missing at $_w. Re-run the installer to restore it."
+  fi
+  if ! _out=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" prune 2>&1); then
+    die "Could not apply your worker choices. The install is not ready." "$_out" \
+      "Fix the reported problem, then run the installer again."
+  fi
+  printf '%s\n' "$_out"
+  # Executor profiles are what the Coordinator dispatches from, and they used to be written only
+  # as a side effect of enabling a worker through this helper. An install whose registry came
+  # from the bundle's generator produced none, so the Coordinator silently fell back to the
+  # example list in the image and workers outside it were undispatchable. Sync unconditionally:
+  # it is idempotent, and it makes the profiles agree with the registry however the registry
+  # was produced. A failure must stop the install: unsynced profiles may route to other workers.
+  if ! _sync=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" sync 2>&1); then
+    die "Could not sync the worker configuration. The install is not ready." "$_sync" \
+      "Fix the reported problem, then run the installer again."
+  fi
+  [ -z "$_sync" ] || printf '%s\n' "$_sync"
+  _n=$(printf '%s\n' "$_out" | sed -n 's/^  \([0-9]\{1,\}\) worker(s) enabled.*/\1/p' | tail -1)
+  if [ "${_n:-0}" = 0 ]; then
+    if command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 \
+       || command -v agy >/dev/null 2>&1 || command -v muse >/dev/null 2>&1; then
+      WORKERS_SUMMARY="none enabled — run: datacore worker add <name>"
+    else
+      WORKERS_SUMMARY="none — no worker CLI installed (claude, codex, agy, muse)"
+    fi
+  else
+    WORKERS_SUMMARY="$_n enabled"
+  fi
+}
+
+# Keep the Startup functions together so the streamed installer can also pass
+# them to a bundle as a standalone shell gate.
+startup_gate_functions() {
+  cat <<'STARTUP_GATE_FUNCTIONS'
+ok()   { printf '  %s✓%s %s\n' "$B" "$R" "$*"; }
+info() { printf '  %s·%s %s\n' "$D" "$R" "$*"; }
+warn() { printf '  %s!%s %s\n' "$B" "$R" "$*"; }
+die()  {
+  printf '\n%sInstall stopped.%s %s\n\n' "$B" "$R" "$1" >&2
+  shift
+  while [ $# -gt 0 ]; do printf '%s\n' "$1" >&2; shift; done
+  printf '\n' >&2
+  exit 1
+}
+
+# every container lives in a Linux VM, and colima can run several profiles at once, each with its
+# own Datacore and its own forwarded host ports. Name the one being installed into, so landing in
+# the wrong VM is visible on the first screen instead of surfacing later as an auth failure.
+container_host_desc() {
+  _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
+  _chd_os=$(docker info --format '{{.OperatingSystem}}/{{.Architecture}}' 2>/dev/null) || _chd_os=""
+  if [ -n "$_chd_ctx" ] && [ -n "$_chd_os" ]; then printf "'%s' (%s)" "$_chd_ctx" "$_chd_os"
+  elif [ -n "$_chd_os" ]; then printf '%s' "$_chd_os"
+  else printf 'unknown'; fi
+}
+
 # Who else is listening on this port, in the words of whatever tool the machine has.
 port_owner() {
   if command -v lsof >/dev/null 2>&1; then
@@ -675,51 +725,6 @@ runtime_port_diagnosis() {
   printf '    then: %s/datacore start\n' "$BIN_DIR"
 }
 
-# ---------------------------------------------------------------- 5b. trim the worker registry
-#
-# The bundle writes its worker registry as the full cartesian product of worker CLI x model alias x
-# role: 29 entries, every one with a live token, on a machine that may have none of those CLIs
-# installed. Fourteen of them are for a CLI the bundle's own catalogue flags as outside the default
-# profile. That is not a configuration anybody chose, and it is the first thing a new user sees when
-# they ask what workers they have.
-#
-# `datacore worker prune` keeps one worker per default-profile family, for the CLIs actually
-# installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
-# add` can enable any of them later without minting anything.
-lean_workers() {
-  _w="$BIN_DIR/lib/worker.sh"
-  if [ ! -f "$_w" ]; then
-    die "The worker helper is missing at $_w. Re-run the installer to restore it."
-  fi
-  if ! _out=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" prune 2>&1); then
-    die "Could not apply your worker choices. The install is not ready." "$_out" \
-      "Fix the reported problem, then run the installer again."
-  fi
-  printf '%s\n' "$_out"
-  # Executor profiles are what the Coordinator dispatches from, and they used to be written only
-  # as a side effect of enabling a worker through this helper. An install whose registry came
-  # from the bundle's generator produced none, so the Coordinator silently fell back to the
-  # example list in the image and workers outside it were undispatchable. Sync unconditionally:
-  # it is idempotent, and it makes the profiles agree with the registry however the registry
-  # was produced. A failure must stop the install: unsynced profiles may route to other workers.
-  if ! _sync=$(DATACORE_INSTALL_ROOT="$INSTALL_ROOT" DATACORE_HOME="$DATA_HOME" sh "$_w" sync 2>&1); then
-    die "Could not sync the worker configuration. The install is not ready." "$_sync" \
-      "Fix the reported problem, then run the installer again."
-  fi
-  [ -z "$_sync" ] || printf '%s\n' "$_sync"
-  _n=$(printf '%s\n' "$_out" | sed -n 's/^  \([0-9]\{1,\}\) worker(s) enabled.*/\1/p' | tail -1)
-  if [ "${_n:-0}" = 0 ]; then
-    if command -v claude >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 \
-       || command -v agy >/dev/null 2>&1 || command -v muse >/dev/null 2>&1; then
-      WORKERS_SUMMARY="none enabled — run: datacore worker add <name>"
-    else
-      WORKERS_SUMMARY="none — no worker CLI installed (claude, codex, agy, muse)"
-    fi
-  else
-    WORKERS_SUMMARY="$_n enabled"
-  fi
-}
-
 # A crash, an empty report, or a truncated report is a failed health check too. Kept as a
 # standalone function so CI validates its doctor output with the same rule as the installer.
 doctor_report_ok() {
@@ -770,6 +775,10 @@ Re-run:      $BIN_DIR/datacore doctor"
     warn "doctor: $_warned — run: datacore doctor"
   fi
 }
+STARTUP_GATE_FUNCTIONS
+}
+
+eval "$(startup_gate_functions)"
 
 # ---------------------------------------------------------------- 6. register AI clients
 
