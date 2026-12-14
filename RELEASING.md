@@ -34,9 +34,11 @@ So the asset set is not written down twice. `make-release.sh` derives it from `i
 ## Steps
 
 Build both architectures first. A release with one architecture 404s for everyone on the other.
+Run these commands from the installer checkout and keep the same shell for the remaining steps.
 
 ```bash
-sh make-release.sh v0.1.90 /path/to/bundle/latest/download
+VERSION=$(sed -n 's/^PINNED_RELEASE="\(.*\)"$/\1/p' install.sh)
+sh make-release.sh "$VERSION" /path/to/bundle/latest/download
 ```
 
 It stages into `dist/<version>/`, writes `SHA256SUMS`, verifies its own output, and prints the
@@ -51,13 +53,17 @@ upload commands. It refuses to:
 It does not upload and does not publish. Both are deliberate.
 
 ```bash
-gh release upload v0.1.90 --repo <owner>/datacore-install dist/v0.1.90/* --clobber
-gh api repos/<owner>/datacore-install/releases/tags/v0.1.90 --jq '.assets[] | [.name, .state] | @tsv'
-gh release edit   v0.1.90 --repo <owner>/datacore-install --draft=false --latest
+REPO=david3xu/datacore-install
+gh release upload "$VERSION" --repo "$REPO" "dist/$VERSION/"* --clobber
+gh api "repos/$REPO/releases/tags/$VERSION" --jq '.assets[] | [.name, .state] | @tsv'
 ```
 
 Before publishing, every staged asset must be present and have state `uploaded`. A failed upload
 entry is not an attached file; retry it before making the release public.
+
+```bash
+gh release edit "$VERSION" --repo "$REPO" --draft=false --latest
+```
 
 ## The last step is the one that is easy to forget
 
@@ -65,7 +71,7 @@ entry is not an attached file; retry it before making the release public.
 publication the tagged installer —
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<owner>/datacore-install/v0.1.90/install.sh
+curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/install.sh"
 ```
 
 — returns `404`. A draft release is fully visible to you and invisible to everyone else, which is
@@ -75,8 +81,8 @@ Verify after publishing:
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' \
-  https://raw.githubusercontent.com/<owner>/datacore-install/v0.1.90/install.sh      # expect 200
-gh api repos/<owner>/datacore-install/releases/latest --jq .tag_name               # expect v0.1.90
+  "https://raw.githubusercontent.com/$REPO/$VERSION/install.sh"  # expect 200
+test "$(gh api "repos/$REPO/releases/latest" --jq .tag_name)" = "$VERSION"
 ```
 
 CI covers all of this in two jobs: *the pinned release is stated the same way everywhere* checks the
