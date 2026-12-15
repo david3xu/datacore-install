@@ -209,10 +209,14 @@ class InstallFlowTests(unittest.TestCase):
             test "$*" = "-q --fail --silent --max-time 5 --noproxy * --write-out \n%{http_code} --unix-socket $(cd -P "$HOME" && pwd -P)/.docker/run/docker.sock http://localhost/containers/json?all=1"
             shift 9
             printf '%s\n' "$2 $3" >> "$HOME/desktop-probes"
-            test ! -f "$HOME/desktop-lost" || exit 1
-            test "${TEST_DESKTOP_DOWN:-0}" = 0 || exit 1
+            test ! -f "$HOME/desktop-lost" || exit 7
+            if [ "${TEST_DESKTOP_DOWN:-0}" != 0 ]; then
+              printf '\n000'
+              exit "$TEST_DESKTOP_DOWN"
+            fi
             if [ "${TEST_DESKTOP_LIST_FAILS:-0}" = 1 ]; then
-              printf '%s\n500' '[]'
+              printf '\n500'
+              exit 22
             elif [ "${TEST_DESKTOP_STACK:-absent}" != absent ]; then
               printf '%s\n200' '[{"Id":"desktop-container","Image":"other","Labels":{"com.docker.compose.project":"datacore-local"}}]'
             else
@@ -524,6 +528,7 @@ class InstallFlowTests(unittest.TestCase):
             ensure_bun() { :; }
             accept_eula() { :; }
             install_command() {
+              touch "$HOME/cli-staging"
               mkdir -p "$BIN_DIR/lib"
               cp datacore "$BIN_DIR/datacore"
               chmod +x "$BIN_DIR/datacore"
@@ -996,7 +1001,7 @@ class InstallFlowTests(unittest.TestCase):
         root, _, _, _, _ = fixture
         app = self.home / "Applications/Docker.app"
         app.mkdir(parents=True)
-        offline = "export TEST_PLATFORM=macos TEST_DESKTOP_DOWN=1"
+        offline = "export TEST_PLATFORM=macos TEST_DESKTOP_DOWN=7"
         for trace in ("app", "context"):
             with self.subTest(trace=trace):
                 if trace == "context":
@@ -1005,7 +1010,7 @@ class InstallFlowTests(unittest.TestCase):
                     metadata.parent.mkdir(parents=True)
                     metadata.write_text('{"Name":"desktop-linux"}')
                 outcome = self.run_transactional_startup(
-                    fixture, MISSING_CLI, offline, args=("--confirm-no-docker-desktop-stack",),
+                    fixture, MISSING_CLI, offline,
                 )
                 self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
                 self.assertIn("[docker_desktop_unverified]", outcome.stderr)
@@ -1023,6 +1028,32 @@ class InstallFlowTests(unittest.TestCase):
         self.assertIn("candidate start and migrate", (self.home / "calls").read_text())
         self.assert_desktop_clearance(root)
 
+    def test_update_confirmation_records_desktop_clearance_when_api_is_unreachable(self):
+        for trace, status in (("app", 7), ("stale socket", 7), ("API timeout", 28)):
+            with self.subTest(trace=trace), tempfile.TemporaryDirectory(dir=self.tmp.name) as directory:
+                self.home = Path(directory)
+                fixture = self.prepare_upgrade()
+                root, _, _, _, executable = fixture
+                (root / "bin").mkdir()
+                executable(root / "bin/datacore", (REPO / "datacore").read_text().removeprefix("#!/bin/sh\n"))
+                if trace == "app":
+                    (self.home / "Applications/Docker.app").mkdir(parents=True)
+                else:
+                    self.make_desktop_socket()
+                offline = f"export TEST_PLATFORM=macos TEST_DESKTOP_DOWN={status} REQUIRE_DESKTOP_CLEARANCE_MARKER=1"
+                refused = self.run_transactional_startup(fixture, MISSING_CLI, offline, via_cli=True)
+                self.assertIn("[docker_desktop_unverified]", refused.stderr)
+                self.assertFalse((self.home / "calls").exists())
+                self.assertFalse((root / ".docker-desktop-cleared").exists())
+
+                updated = self.run_transactional_startup(
+                    fixture, MISSING_CLI, offline, args=("--confirm-no-docker-desktop-stack",), via_cli=True,
+                )
+                self.assertEqual(updated.returncode, 0, updated.stdout + updated.stderr)
+                self.assert_desktop_clearance(root)
+                self.assertIn("candidate start and migrate", (self.home / "calls").read_text())
+                self.assertEqual((self.home / "desktop-probes").exists(), trace != "app")
+
     def test_confirmation_cannot_bypass_a_reachable_desktop_with_a_failed_container_list(self):
         fixture = self.prepare_upgrade()
         self.make_desktop_socket()
@@ -1034,6 +1065,29 @@ class InstallFlowTests(unittest.TestCase):
         self.assertIn("[docker_desktop_unverified]", failed.stderr)
         self.assertFalse((self.home / "calls").exists())
         self.assertFalse(os.path.lexists(fixture[0] / ".docker-desktop-cleared"))
+
+    def test_confirmation_updates_an_older_helper_before_resuming_an_update(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, _, _ = fixture
+        macos = "export TEST_PLATFORM=macos"
+        interrupted = self.run_transactional_startup(fixture, MISSING_CLI, macos + " CRASH_AT=backup-taken")
+        self.assertEqual(interrupted.returncode, -9, interrupted.stderr)
+        (root / ".install-lock").rmdir()
+        (self.home / "cli-staging").unlink()
+        (root / "bin/lib/colima.sh").write_text(
+            FIXTURE_COLIMA.replace("desktop_api_unreachable()", "legacy_desktop_api_unreachable()")
+            .replace("${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}", "0")
+        )
+        (self.home / "Applications/Docker.app").mkdir(parents=True)
+
+        retried = self.run_transactional_startup(
+            fixture, MISSING_CLI, macos + " REQUIRE_DESKTOP_CLEARANCE_MARKER=1",
+            args=("--confirm-no-docker-desktop-stack",), via_cli=True,
+        )
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertTrue((self.home / "cli-staging").exists())
+        self.assert_desktop_clearance(root)
+        self.assertFalse((root / ".pre-update-backup").exists())
 
     def test_macos_upgrade_after_compose_down_uses_only_colima(self):
         fixture = self.prepare_upgrade()
@@ -1123,6 +1177,37 @@ class InstallFlowTests(unittest.TestCase):
                     self.assertFalse((root / ".pre-update-backup").exists())
             config.write_bytes(original)
 
+    def test_update_refuses_duplicate_bundle_env_keys_before_cli_staging(self):
+        fixture = self.prepare_upgrade()
+        root, previous, target, _, _ = fixture
+        cli = root / "bin/datacore"
+        cli.parent.mkdir()
+        cli.write_text("previous wrapper\n")
+        for bundle in (previous, target):
+            config = bundle / ".env"
+            original = config.read_text()
+            for key, second in (
+                ("COMPOSE_PROJECT_NAME", "fixture-private-second"),
+                ("COMPOSE_PROJECT_NAME", "fixture-private-first"),
+                ("OTHER_SETTING", "fixture-private-second"),
+            ):
+                with self.subTest(bundle=bundle.name, key=key):
+                    config.write_text(original + f"{key}=fixture-private-first\n\nexport {key}=\"{second}\"\n")
+                    result = self.run_transactional_startup(fixture, MISSING_CLI, "export TEST_PLATFORM=macos")
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("[bundle_env_duplicate_key]", result.stderr)
+                    self.assertIn(f"{key} on lines 3 and 5", result.stderr)
+                    self.assertIn("Keep exactly one assignment", result.stderr)
+                    self.assertIn("docker compose ls", result.stderr)
+                    self.assertIn("com.docker.compose.project", result.stderr)
+                    self.assertNotIn("fixture-private-", result.stdout + result.stderr)
+                    self.assertFalse((self.home / "calls").exists())
+                    self.assertFalse((self.home / "cli-staging").exists())
+                    self.assertFalse((root / ".pre-update-backup").exists())
+                    self.assertEqual(cli.read_text(), "previous wrapper\n")
+                    self.assertEqual((root / "current").resolve(), previous.resolve())
+            config.write_text(original)
+
     def test_macos_update_carries_saved_project_to_each_filtered_compose_child(self):
         for mode in ("plugin", "standalone", "fallback"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.tmp.name) as directory:
@@ -1173,6 +1258,20 @@ class InstallFlowTests(unittest.TestCase):
         state = marker.read_bytes()
         helper = root / "bin/lib/update-recovery.sh"
         helper.write_text('require_update_state_v2() { touch "$HOME/legacy-recovery-invoked"; }\n')
+        candidate_env = Path(state.decode().splitlines()[2]) / ".env"
+        original = candidate_env.read_text()
+        candidate_env.write_text(original + "COMPOSE_PROJECT_NAME=fixture-private\nCOMPOSE_PROJECT_NAME=fixture-private\n")
+        staging = self.home / "cli-staging"
+        staging.unlink()
+        duplicate = self.run_transactional_startup(fixture, MISSING_CLI, macos, via_cli=True)
+        self.assertEqual(duplicate.returncode, 1, duplicate.stderr)
+        self.assertIn("[bundle_env_duplicate_key]", duplicate.stderr)
+        self.assertNotIn("fixture-private", duplicate.stdout + duplicate.stderr)
+        self.assertFalse(staging.exists())
+        self.assertEqual((self.home / "calls").read_text(), calls)
+        self.assertEqual(marker.read_bytes(), state)
+        candidate_env.write_text(original)
+
         with (previous / ".env").open("a") as config:
             config.write("DOCKER_HOST=fixture-private-target\n")
         failed = self.run_transactional_startup(fixture, MISSING_CLI, macos, via_cli=True)
@@ -1658,6 +1757,8 @@ start_stack
     def test_fresh_macos_installer_starts_colima_and_enters_the_bundle_on_colima(self):
         root, _, target, _, executable = self.prepare_upgrade()
         (root / "current").unlink()
+        config = target / ".env"
+        config.write_text("export " + config.read_text() + "export DATACORE_WORKER_PROJECT_WORKSPACES='{\"project\":\"/fixture\"}'\n")
         source = self.home / "installer source"
         for filename in re.search(r'^CLI_FILES="(.*)"$', INSTALL, re.M).group(1).split():
             path = source / filename
@@ -1691,6 +1792,7 @@ main "$@"
         self.assertTrue((root / "bin/lib/colima.sh").exists())
         config = (root / "current/.env").read_text().splitlines()
         self.assertIn("COMPOSE_PROJECT_NAME=fixture-project", config)
+        self.assertIn("DATACORE_WORKER_PROJECT_WORKSPACES='{\"project\":\"/fixture\"}'", config)
         self.assertTrue(all(line.startswith("colima ")
                             for line in (self.home / "docker-routing").read_text().splitlines()))
         self.assertFalse((self.home / "desktop-probes").exists())

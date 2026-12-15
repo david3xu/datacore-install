@@ -210,6 +210,40 @@ fetch() {
   fi
 }
 
+# Check here as well as in the Colima helper. The installed CLI can predate
+# duplicate-key checks and must stay in place until the installer checks the env.
+require_unique_bundle_env() (
+  _env=$1
+  [ -f "$_env" ] || exit 0
+  _duplicate=$(LC_ALL=C awk '
+    match($0, /^[[:blank:]]*(export[[:blank:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*=/) {
+      key = substr($0, 1, RLENGTH - 1)
+      sub(/^[[:blank:]]*(export[[:blank:]]+)?/, "", key)
+      sub(/[[:blank:]]+$/, "", key)
+      if (key in first_line) {
+        printf "%s on lines %d and %d\n", key, first_line[key], NR
+        exit
+      }
+      first_line[key] = NR
+    }
+  ' < "$_env") || die "Could not inspect ${2:-$_env}."
+  [ -z "$_duplicate" ] ||
+    die "[bundle_env_duplicate_key] ${2:-$_env} assigns $_duplicate." \
+      "Keep exactly one assignment for each key. Keep the Compose project name the running stack uses." \
+      "Find the name with 'docker compose ls' on Colima or the container's 'com.docker.compose.project' label."
+)
+
+require_unique_pending_bundle_envs() (
+  [ -f "$UPDATE_STATE" ] && [ ! -L "$UPDATE_STATE" ] || exit 0
+  # The recovery helper may need replacing. Check both recorded bundles before
+  # publishing its replacement or letting it act on the interrupted update.
+  if { IFS= read -r _phase && IFS= read -r _previous && IFS= read -r _candidate; } < "$UPDATE_STATE"; then
+    for _bundle in "$_previous" "$_candidate"; do
+      case "$_bundle" in /*) require_unique_bundle_env "$_bundle/.env" ;; esac
+    done
+  fi
+)
+
 download_and_verify() {
   # Use the physical temp directory for the startup guard and logs,
   # so they stay reachable if the original TMPDIR symlink changes during the update.
@@ -249,7 +283,8 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
   # lexically-last name picks the wrong install as soon as a second version is present — and
   # 0.1.9 sorts after 0.1.10 — so an upgrade, or a deliberate DATACORE_VERSION downgrade, would
   # configure and start a directory this run never unpacked.
-  _name=$(tar -tzf "$TMP/$archive" | sed -n 's|^\(datacore-local-edition-[^/]*\)/.*|\1|p' | head -1)
+  _members=$(tar -tzf "$TMP/$archive") || die "Could not list the bundle archive."
+  _name=$(printf '%s\n' "$_members" | sed -n 's|^\(datacore-local-edition-[^/]*\)/.*|\1|p' | head -1)
   [ -n "$_name" ] || die "The archive did not contain a bundle directory."
   BUNDLE_DIR="$INSTALL_ROOT/versions/$_name"
 
@@ -261,6 +296,13 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
     TARGET_SUPPORTS_STARTUP_GATE=1
   fi
   require_startup_gate
+
+  if printf '%s\n' "$_members" | grep -Fxq "$_name/.env"; then
+    _archive_env="$TMP/bundle.env"
+    tar -xOzf "$TMP/$archive" "$_name/.env" > "$_archive_env" || die "Could not inspect the bundle archive's .env."
+    require_unique_bundle_env "$_archive_env" "$BUNDLE_DIR/.env"
+    rm -f "$_archive_env"
+  fi
 }
 
 require_startup_gate() {
@@ -669,9 +711,9 @@ Full output: $_envlog"
   # replacing the .env.example placeholder: the bundle's own generator writes
   # DATACORE_HOME=$HOME/.datacore-local, which is a path another Datacore install may already own, so
   # honouring it would point a new install at an existing install's data.
-  if grep -q '^DATACORE_HOME=' .env 2>/dev/null; then
+  if grep -Eq '^(export )?DATACORE_HOME=' .env 2>/dev/null; then
     tmp_env=$(mktemp)
-    sed "s|^DATACORE_HOME=.*|DATACORE_HOME=$DATA_HOME|" .env > "$tmp_env" && mv "$tmp_env" .env
+    sed -E "s|^(export )?DATACORE_HOME=.*|DATACORE_HOME=$DATA_HOME|" .env > "$tmp_env" && mv "$tmp_env" .env
   else
     printf 'DATACORE_HOME=%s\n' "$DATA_HOME" >> .env
   fi
@@ -728,7 +770,7 @@ Full output: $_envlog"
       *) _ws_keep="$_ws_val" ;;
     esac
   done <<WS_COPIES
-$(grep '^DATACORE_WORKER_PROJECT_WORKSPACES=' .env 2>/dev/null || true)
+$(grep -E '^(export )?DATACORE_WORKER_PROJECT_WORKSPACES=' .env 2>/dev/null || true)
 WS_COPIES
 
   if [ -z "$_ws_keep" ]; then
@@ -743,7 +785,7 @@ WS_COPIES
   # dropped, and a file that never had the key gets it appended.
   _ws_tmp=$(mktemp) || die "Could not create a temporary file."
   WS_LINE="DATACORE_WORKER_PROJECT_WORKSPACES='$_ws_keep'" awk '
-    /^DATACORE_WORKER_PROJECT_WORKSPACES=/ {
+    /^(export )?DATACORE_WORKER_PROJECT_WORKSPACES=/ {
       if (!done) { print ENVIRON["WS_LINE"]; done = 1 }
       next
     }
@@ -1571,7 +1613,8 @@ install_command() {
   done
   chmod +x "$CLI_STAGE/datacore"
   if [ "${PLATFORM_OS:-}" = macos ]; then
-    ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_trace >/dev/null 2>&1 ) ||
+    ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_trace >/dev/null 2>&1 &&
+      { [ "${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}" = 0 ] || command -v desktop_api_unreachable >/dev/null 2>&1; } ) ||
       die "[update_recovery_unavailable] This release must ship the current Colima helper."
   fi
   if [ -e "${UPDATE_STATE:-}" ] || [ -L "${UPDATE_STATE:-}" ] ||
@@ -1743,10 +1786,11 @@ EOF
 # ---------------------------------------------------------------- main
 
 main() {
-  # Accept the old confirmation flag for callers already using it.
+  INSTALLER_CONFIRMED_NO_DESKTOP_STACK=0
   case "$#:${1:-}" in
-    0:|1:--confirm-no-docker-desktop-stack) ;;
-    *) die "Usage: sh install.sh" ;;
+    0:) ;;
+    1:--confirm-no-docker-desktop-stack) INSTALLER_CONFIRMED_NO_DESKTOP_STACK=1 ;;
+    *) die "Usage: sh install.sh [--confirm-no-docker-desktop-stack]" ;;
   esac
   say ""; say "${B}Installing Datacore${R}"
   step "Checking your machine";      detect_platform
@@ -1754,11 +1798,14 @@ main() {
   _mac_bun_ready=0
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
+    require_unique_bundle_env "$INSTALL_ROOT/current/.env"
+    require_unique_pending_bundle_envs
     # A pending transaction may have been created by a helper without the
     # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
     if [ "${PLATFORM_OS:-}" = macos ] && ! (
       [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
         command -v docker_desktop_trace >/dev/null 2>&1 &&
+        { [ "$INSTALLER_CONFIRMED_NO_DESKTOP_STACK" = 0 ] || command -v desktop_api_unreachable >/dev/null 2>&1; } &&
         [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
         command -v require_update_launch_runtime >/dev/null 2>&1
     ); then
@@ -1783,6 +1830,7 @@ main() {
     check_recovery_pending
   fi
   resolve_previous_bundle
+  if [ -n "$PREVIOUS_DIR" ]; then require_unique_bundle_env "$PREVIOUS_DIR/.env"; fi
   require_fix_forward_version
   if [ -z "$PREVIOUS_DIR" ]; then
     backup_before_update
@@ -1792,6 +1840,7 @@ main() {
     fi
   fi
   step "Staging";                    stage_bundle
+  require_unique_bundle_env "$BUNDLE_DIR/.env"
   step "Licence";                    accept_eula
   if [ -z "$_requested_bundle" ]; then
     step "Installing the command";   install_command

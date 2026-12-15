@@ -7,6 +7,7 @@
 #   DATACORE_INSTALL_ROOT   where versions are kept (default: ~/.datacore)
 
 set -eu
+unset INSTALLER_CONFIRMED_NO_DESKTOP_STACK
 
 # The installer places this script at <install root>/bin/datacore, so our own location is the
 # install we belong to. Trust it over a guess at $HOME: an install with a custom
@@ -98,7 +99,7 @@ run_installer() {
   command -v curl >/dev/null 2>&1 || die "curl is needed to fetch the installer."
   case "$#:${1:-}" in
     0:|1:--confirm-no-docker-desktop-stack) ;;
-    *) die "Usage: datacore update" ;;
+    *) die "Usage: datacore update [--confirm-no-docker-desktop-stack]" ;;
   esac
   DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
   printf 'Fetching the installer from %s\n\n' "$INSTALLER_URL"

@@ -240,6 +240,19 @@ touch "$HOME/colima-socket-ready"
         self.assertEqual(config.read_text(), assignment)
         self.assertFalse(self.start_marker.exists())
 
+    def test_manual_start_refuses_duplicate_env_keys_before_starting_colima(self):
+        (self.current / ".env").write_text(
+            "COMPOSE_PROJECT_NAME=fixture-private-first\n"
+            "export COMPOSE_PROJECT_NAME=fixture-private-second\n"
+        )
+        result = self.run_cli("start", TEST_OS="Darwin")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("[bundle_env_duplicate_key]", result.stderr)
+        self.assertIn("COMPOSE_PROJECT_NAME on lines 1 and 2", result.stderr)
+        self.assertNotIn("fixture-private-", result.stdout + result.stderr)
+        self.assertFalse((self.home / "colima-invoked").exists())
+        self.assertFalse(self.start_marker.exists())
+
     def test_missing_socket_or_regular_file_is_unavailable_without_a_docker_probe(self):
         for socket_present in (False, True):
             with self.subTest(regular_file=socket_present):

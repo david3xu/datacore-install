@@ -138,6 +138,9 @@ If `[bundle_docker_target_override]` appears, remove the named assignment from t
 `.env` file shown in the error and retry. Keep `COMPOSE_PROJECT_NAME` and its value to preserve
 the stack's identity. If `[bundle_env_unparseable]` appears, fix the reported line. Use LF line
 endings, one uppercase `KEY=value` assignment per line and an optional `export ` prefix.
+If `[bundle_env_duplicate_key]` appears, keep exactly one assignment for the reported key.
+Keep the Compose project name used by the running stack. Find it with `docker compose ls`
+on Colima or in the container's `com.docker.compose.project` label.
 
 ### Move an existing macOS install from Docker Desktop to Colima
 
@@ -157,6 +160,10 @@ include stopped containers. Complete step 1 before retrying. If you see
 containers, and remove any it finds. A successful check with zero Datacore containers
 records clearance in `<install-root>/.docker-desktop-cleared`. Remove the marker before
 recreating any Datacore containers in Docker Desktop.
+
+If Docker Desktop is unreachable and you have confirmed it has no Datacore containers,
+run `datacore update --confirm-no-docker-desktop-stack` to record clearance and continue.
+A reachable Docker Desktop must return a container list with no Datacore containers.
 
 You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
 scripts run on bun; if your machine has none, the installer puts a private copy in

@@ -36,6 +36,11 @@ read_colima_bundle_project() (
       value = substr($0, RLENGTH + 1)
       key = substr($0, 1, RLENGTH - 1)
       sub(/^export /, "", key)
+      if (key in first_line) {
+        error = "duplicate:" key " on lines " first_line[key] " and " NR
+        exit
+      }
+      first_line[key] = NR
       if (value ~ ("^( |" unicode_space ")")) invalid()
       if (value ~ /^["\047]/) {
         if (!match(value, /^("([^"\\]|\\.)*"|\047[^\047]*\047)/) ||
@@ -46,15 +51,14 @@ read_colima_bundle_project() (
         if (value ~ unicode_space || value ~ / +[A-Za-z_][A-Za-z0-9_]* *=/) invalid()
         sub(/ *$/, "", value)
       }
-      if (key == "HOME" || key ~ /^DOCKER_/ || (key ~ /^COMPOSE_/ && key != "COMPOSE_PROJECT_NAME")) {
-        error = "key:" key
-        exit
-      }
+      if (override == "" &&
+          (key == "HOME" || key ~ /^DOCKER_/ || (key ~ /^COMPOSE_/ && key != "COMPOSE_PROJECT_NAME"))) override = key
       if (key == "COMPOSE_PROJECT_NAME" || key == "DATACORE_LOCAL_COMPOSE_PROJECT" ||
           key == "DATACORE_COMPOSE_PROJECT" || key == "DATACORE_HOME") settings[key] = value
     }
     END {
       if (error != "") print error
+      else if (override != "") print "key:" override
       else if (mode == "desktop")
         print "settings:" settings["COMPOSE_PROJECT_NAME"] "\n" settings["DATACORE_COMPOSE_PROJECT"] "\n" settings["DATACORE_HOME"]
       else if (settings["COMPOSE_PROJECT_NAME"] != "") print "settings:" settings["COMPOSE_PROJECT_NAME"]
@@ -68,6 +72,9 @@ read_colima_bundle_project() (
   fi
   case "$_result" in
     line:*) die "[bundle_env_unparseable] Bundle .env line ${_result#line:}." ;;
+    duplicate:*) die "[bundle_env_duplicate_key] $_env assigns ${_result#duplicate:}." \
+      "Keep exactly one assignment for each key. Keep the Compose project name the running stack uses." \
+      "Find the name with 'docker compose ls' on Colima or the container's 'com.docker.compose.project' label." ;;
     key:*) _key=${_result#key:}
       die "[bundle_docker_target_override] $_key in $_env can override the Colima target." \
         "Remove the $_key assignment from that file, then retry." ;;
@@ -196,6 +203,15 @@ docker_desktop_trace() (
     "$(desktop_realpath "$2")"
 ) 2>/dev/null
 
+desktop_api_unreachable() {
+  # A connection failure or a timeout before HTTP leaves the API unreachable.
+  case "$1" in
+    7) return 0 ;;
+    28) [ "$2" = "$(printf '\n000')" ] ;;
+    *) return 1 ;;
+  esac
+}
+
 desktop_api_check() (
   _socket=$1
   _project=$2
@@ -203,7 +219,10 @@ desktop_api_check() (
   _settings=$(read_colima_bundle_project "$_bundle" desktop) || exit 2
   _response=$(env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl \
     -q --fail --silent --max-time 5 --noproxy '*' --write-out '\n%{http_code}' \
-    --unix-socket "$_socket" 'http://localhost/containers/json?all=1') || exit 2
+    --unix-socket "$_socket" 'http://localhost/containers/json?all=1') || {
+    if desktop_api_unreachable "$?" "$_response"; then exit 11; fi
+    exit 2
+  }
   printf '%s' "$_response" | bun -e '
     const fs = require("node:fs");
     const { join, resolve } = require("node:path");
@@ -263,18 +282,27 @@ require_no_desktop_stack() (
   HOME=$_colima_home
   export HOME
   _move_guide="https://github.com/david3xu/datacore-install#move-an-existing-macos-install-from-docker-desktop-to-colima"
+  _desktop_offline=0
   if _trace=$(docker_desktop_trace /Applications/Docker.app /var/run/docker.sock "$_desktop_marker"); then
     case "$_trace" in
       '') exit 0 ;;
+      trace) _desktop_offline=1 ;;
       socket:*)
         if desktop_api_check "${_trace#socket:}" "$_project" "$_bundle"; then
           record_desktop_clearance "$_desktop_marker"
           exit $?
-        elif [ "$?" = 10 ]; then
-          die "[docker_desktop_unverified] [docker_desktop_stack_running] Docker Desktop has Datacore containers." \
-            "Stop and remove that stack in Docker Desktop without deleting its data. Follow the README move guide: $_move_guide"
+        else
+          case "$?" in
+            10) die "[docker_desktop_unverified] [docker_desktop_stack_running] Docker Desktop has Datacore containers." \
+                  "Stop and remove that stack in Docker Desktop without deleting its data. Follow the README move guide: $_move_guide" ;;
+            11) _desktop_offline=1 ;;
+          esac
         fi ;;
     esac
+  fi
+  if [ "$_desktop_offline" = 1 ] && [ "${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}" = 1 ]; then
+    record_desktop_clearance "$_desktop_marker"
+    exit $?
   fi
   die "[docker_desktop_unverified] Could not verify that Docker Desktop has zero Datacore containers." \
     "Open Docker Desktop so Datacore can verify the container list, then retry. Follow the README move guide: $_move_guide"
