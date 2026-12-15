@@ -26,7 +26,11 @@ class CliGuardTests(unittest.TestCase):
         self.fetch_marker = self.home / "fetch-invoked"
 
         fake_start = self.current / "start-datacore-local.sh"
-        fake_start.write_text('#!/bin/sh\ntouch "$HOME/start-invoked"\n')
+        fake_start.write_text(
+            '#!/bin/sh\n'
+            'if [ "$TEST_OS" = Darwin ]; then docker compose up || exit $?; fi\n'
+            'touch "$HOME/start-invoked"\n'
+        )
         fake_start.chmod(0o755)
         fake_curl = self.home / "curl"
         fake_curl.write_text('#!/bin/sh\ntouch "$HOME/fetch-invoked"\nexit 99\n')
@@ -40,16 +44,48 @@ class CliGuardTests(unittest.TestCase):
         fake_restore.write_text('#!/bin/sh\ntouch "$HOME/restore-invoked"\n')
         fake_restore.chmod(0o755)
 
+        fake_uname = self.home / "uname"
+        fake_uname.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_OS"\n')
+        fake_uname.chmod(0o755)
+
+        fake_docker = self.home / "docker"
+        fake_docker.write_text(r"""#!/bin/sh
+set -eu
+test "$DOCKER_CONTEXT" = colima
+test "${DOCKER_HOST+x}" != x
+case "$*" in
+  'context inspect colima --format {{.Endpoints.docker.Host}}')
+    printf '%s\n' "${TEST_COLIMA_ENDPOINT:-unix://$HOME/.colima/default/docker.sock}" ;;
+  info) test -f "$HOME/colima-running" ;;
+  'compose up') touch "$HOME/compose-invoked" ;;
+  *) exit 99 ;;
+esac
+""")
+        fake_docker.chmod(0o755)
+
+        fake_colima = self.home / "colima"
+        fake_colima.write_text("""#!/bin/sh
+set -eu
+test "$*" = 'start --profile default --activate=false'
+test "${COLIMA_HOME+x}" != x
+touch "$HOME/colima-invoked"
+test "${TEST_COLIMA_FAIL:-0}" = 0
+touch "$HOME/colima-running"
+""")
+        fake_colima.chmod(0o755)
+
     def tearDown(self):
         self.tmp.cleanup()
 
-    def run_cli(self, *args):
+    def run_cli(self, *args, **test_env):
         env = {
             **os.environ,
             "HOME": str(self.home),
             "TMPDIR": str(self.home),
             "PATH": f"{self.home}:{os.environ['PATH']}",
             "DATACORE_INSTALL_ROOT": str(self.install_root),
+            "TEST_OS": "Linux",
+            **test_env,
         }
         return subprocess.run(
             ["sh", str(DATACORE), *args],
@@ -86,6 +122,30 @@ class CliGuardTests(unittest.TestCase):
         result = self.run_cli("restore", str(self.home / "archive.tar.gz"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.restore_marker.exists())
+
+    def test_start_ignores_the_active_context_and_host_override_and_starts_colima(self):
+        result = self.run_cli(
+            "start", TEST_OS="Darwin", DOCKER_CONTEXT="default", DOCKER_HOST="unix:///elsewhere.sock",
+            COLIMA_HOME="/elsewhere",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.home / "colima-invoked").exists())
+        self.assertTrue((self.home / "compose-invoked").exists())
+        self.assertTrue(self.start_marker.exists())
+
+    def test_colima_start_failure_blocks_the_bundle_start(self):
+        result = self.run_cli("start", TEST_OS="Darwin", TEST_COLIMA_FAIL="1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[colima_unavailable]", result.stderr)
+        self.assertIn("Run: env -u COLIMA_HOME colima start --profile default --activate=false", result.stderr)
+        self.assertTrue((self.home / "colima-invoked").exists())
+        self.assertFalse(self.start_marker.exists())
+
+    def test_retargeted_colima_context_blocks_the_bundle_start(self):
+        result = self.run_cli("start", TEST_OS="Darwin", TEST_COLIMA_ENDPOINT="unix:///elsewhere.sock")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[colima_unavailable]", result.stderr)
+        self.assertFalse((self.home / "compose-invoked").exists())
 
     def test_recovery_blocks_any_wrapper_path_that_can_start_services(self):
         (self.install_root / ".pre-update-backup").write_text("candidate-launching\n")

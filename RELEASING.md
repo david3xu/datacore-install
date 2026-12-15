@@ -21,15 +21,17 @@ Ship the database-aware installer with 0.1.97. Runtime 0.1.96 enforces the migra
 cannot start on a database that has committed migrations 007 (run alarms) and 008 (bridge readiness).
 When changing the bundle updater or its Compose commands, verify the installer still prevents the
 bundle's internal rollback from restarting the previous stack after candidate launch. Publish
-the updated `datacore` and `update-recovery.sh` assets together with the 0.1.97 bundle. The installer
-requires both before starting an update with existing data.
+the updated `datacore`, `update-recovery.sh`, and `colima.sh` assets together with the 0.1.97 bundle.
+The installer requires compatible wrapper and recovery scripts for an update with existing data
+and the Colima helper on macOS.
 
 Use this text in the Datacore 0.1.97 release notes.
 
 > Local Edition updates and same-version reinstalls now snapshot the database and Coordinator
 > configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
-> with no data skips the snapshot. The installer verifies which Docker daemon owns the previous
-> stack before stopping it. If the installer cannot verify ownership, shutdown, or the backup,
+> with no data skips the snapshot. Local Edition on macOS requires Colima. An update refuses
+> if Docker Desktop is running the Datacore stack. If the installer cannot verify runtime access,
+> shutdown, or the backup,
 > it holds starts and prints how to retry. After a verified backup, an early failure can restart
 > the previous release with its existing data. Once the candidate may have started, a failed
 > update stops the stack and prints the backup path. Retry with `datacore update` to keep the
@@ -67,6 +69,14 @@ set after the snapshot, and container-owned PostgreSQL data.
 
 ### macOS login launcher
 
+The 0.1.97 login launcher must use the default Colima profile. Set `DOCKER_CONTEXT=colima`
+and delete `DOCKER_HOST` in the environment passed to Docker and bundle children. Validate that
+the context points to `unix://$HOME/.colima/default/docker.sock` before contacting the daemon.
+Use that context for every Docker readiness probe and for the final start. If Colima is down,
+run `env -u COLIMA_HOME colima start --profile default --activate=false` and wait on Colima only. If it still cannot
+be reached, return exit code 1 with `[colima_unavailable]` and the exact start command. Preserve
+the Colima environment through Compose subprocesses and bundle env loading.
+
 In `deploy/local-edition/support/launchd/start-datacore-local-login.ts`, resolve the install root
 from `env.DATACORE_INSTALL_ROOT` when supplied. Otherwise derive it from the lexical bundle path.
 For `<root>/current` or a bundle directly under `<root>`, use its parent. For
@@ -84,11 +94,15 @@ Run: datacore recover
 ```
 
 Repeat the check after `waitForDocker` and immediately before launching. For installer-managed
-installs, run `<root>/bin/datacore start` with `DATACORE_INSTALL_ROOT` set to that root. The wrapper
-takes the install lock and checks the marker under the lock, closing the race between the
-launcher check and an update. Use the direct bundle start only for standalone bundles that have no
-installer wrapper or explicit installer root. When an explicit installer root lacks its wrapper,
-return an error asking the user to repair the installed command.
+installs, run `<root>/bin/datacore start` with `DATACORE_INSTALL_ROOT` set to that root before
+starting Colima. The wrapper takes the install lock, checks the marker again, and checks for a
+competing Desktop stack before it starts Colima. Use the direct bundle start only for standalone
+bundles that have neither an installer wrapper nor an explicit installer root. Before starting
+Colima or launching a standalone bundle, issue a read-only `ps` against Docker Desktop's macOS
+user socket to check for running containers with the same Compose project label. If one is
+running, return `[docker_desktop_stack_running]` and direct the user to stop that stack in Docker
+Desktop. When an explicit installer root lacks its wrapper, ask the user to repair the installed
+command and return an error.
 
 In `support/launchd/install-macos-login-agent.ts`, pass the resolved installer root into the plist
 when it invokes the launcher. Add optional `installRoot` to `LaunchAgentOptions` and emit the
@@ -96,7 +110,8 @@ XML-escaped `DATACORE_INSTALL_ROOT` beside `PATH` in
 `support/clients/config-files.ts`. The installer already supplies the correct root to the agent
 installation command. In bundle tests, verify a pending marker causes zero Docker, Colima, and
 start calls, a marker created during the Docker wait prevents the final start, and a custom
-installer root uses its own wrapper and marker.
+installer root uses its own wrapper and marker. Verify a conflicting active context and
+`DOCKER_HOST` cannot influence the Docker endpoint, and a running Desktop stack blocks startup.
 
 ## Why it is a script
 

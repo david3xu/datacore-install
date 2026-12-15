@@ -28,7 +28,8 @@ def function(name):
 
 
 def shell(code, home, *, tmpdir=None):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("DATACORE_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("DATACORE_") and k not in ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_HOME")}
     env.update(HOME=str(home), TMPDIR=str(home if tmpdir is None else tmpdir))
     return subprocess.run(
         ["sh", "-c", "set -eu\n" + code], cwd=REPO, env=env,
@@ -213,41 +214,62 @@ class InstallFlowTests(unittest.TestCase):
         executable(self.home / "uname", """
             case "$1:${TEST_PLATFORM:-linux}" in -s:macos) echo Darwin ;; *) echo Linux ;; esac
         """)
-        executable(self.home / "plutil", 'test "$1" = -replace && test -x "$4"\n')
+        executable(self.home / "plutil", """
+            case "$1:$2" in
+              -replace:ProgramArguments.0)
+                test "$4" = "$HOME/install/bin/datacore" && test -x "$4"
+                echo 'login wrapper' >> "$HOME/plist-changes" ;;
+              -replace:ProgramArguments.1) exit 1 ;;
+              -insert:ProgramArguments.1)
+                test "$4" = start
+                echo 'login start verb' >> "$HOME/plist-changes" ;;
+              *) exit 99 ;;
+            esac
+        """)
         executable(self.home / "colima", """
-            test "$1" = start
+            test "$*" = 'start --profile default --activate=false'
+            test "${DOCKER_HOST+x}" != x
+            test "$DOCKER_CONTEXT" = colima
             echo 'start colima' >> "$HOME/calls"
             test "${FAIL_COLIMA:-0}" = 0
             touch "$HOME/runtime-started"
         """)
         executable(self.home / "docker", """
             context=${DOCKER_CONTEXT:-${TEST_DOCKER_CONTEXT:-default}}
-            if [ -z "${DOCKER_CONTEXT:-}" ] && [ -f "$HOME/runtime-started" ]; then context=colima; fi
-            if [ -z "${DOCKER_CONTEXT:-}" ] && [ -n "${DOCKER_HOST:-}" ]; then context=default; fi
+            if [ "$1" = --host ]; then
+              test "$2" = "unix://$HOME/.docker/run/docker.sock"
+              test "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}" = ''
+              shift 2
+              echo "$*" >> "$HOME/desktop-probes"
+              test "${TEST_DESKTOP_DOWN:-0}" = 0 || exit 1
+              case "$*" in
+                'ps -q --filter label=com.docker.compose.project=datacore-local')
+                  if [ "${TEST_DESKTOP_RUNNING:-0}" = 1 ]; then echo desktop-container; fi ;;
+                *) exit 92 ;;
+              esac
+              exit 0
+            fi
             endpoint_for() {
-                case "$1" in
-                  default) printf '%s\\n' "${DOCKER_HOST:-unix:///var/run/docker.sock}" ;;
-                  desktop-linux) printf '%s\\n' "${TEST_DESKTOP_ENDPOINT:-unix:///fixture/.docker/desktop/docker.sock}" ;;
-                  colima) printf '%s\\n' unix:///fixture/.colima/default/docker.sock ;;
-                  *) return 1 ;;
-                esac
+              case "$1" in
+                default) printf '%s\n' "${DOCKER_HOST:-unix:///var/run/docker.sock}" ;;
+                colima) printf '%s\n' "${TEST_COLIMA_ENDPOINT:-unix://$HOME/.colima/default/docker.sock}" ;;
+                *) return 1 ;;
+              esac
             }
+            printf '%s %s\n' "$context" "$1" >> "$HOME/docker-routing"
             case "$1:${2:-}" in
-              context:show) printf '%s\\n' "$context"; exit 0 ;;
+              context:show) printf '%s\n' "$context"; exit 0 ;;
               context:inspect) test "$4:$5" = '--format:{{.Endpoints.docker.Host}}'; endpoint_for "$3"; exit $? ;;
-              context:ls) printf '%s\\n' "$context" "${TEST_OTHER_CONTEXT:-}"; exit 0 ;;
             esac
-            endpoint=$(endpoint_for "$context")
-            case "$endpoint" in
-              */.docker/desktop/*)
-                test "${TEST_DESKTOP_DOWN:-0}" = 0 && test ! -f "$HOME/desktop-lost" || exit 1
-                daemon=${TEST_DESKTOP_DAEMON_ID:-desktop-daemon}
-                engine='Docker Desktop' ;;
-              */.colima/*)
+            case "$context" in
+              colima)
+                test "${DOCKER_HOST+x}" != x
+                test ! -f "$HOME/colima-lost" || exit 1
                 test "${TEST_COLIMA_DOWN:-0}" = 0 || test -f "$HOME/runtime-started" || exit 1
                 daemon=colima-daemon
                 engine=Colima ;;
-              *) daemon=linux-daemon; engine=Linux ;;
+              default) daemon=linux-daemon; engine=Linux ;;
+              *) exit 91 ;;
             esac
             if [ "$1" != info ]; then printf '%s %s\\n' "$daemon" "$1" >> "$HOME/docker-actions"; fi
             case "$1" in
@@ -297,12 +319,11 @@ class InstallFlowTests(unittest.TestCase):
                 exit 0 ;;
               ps)
                 case "$*" in *label=com.docker.compose.project=datacore-local) ;; *) exit 92 ;; esac
-                if [ "$daemon" = "${TEST_PROJECT_DAEMON:-$daemon}" ]; then
-                  case "$2:$(cat "$HOME/stack-state")" in
-                    -aq:*|*:'old running') echo previous-container ;;
-                    *:'candidate running') echo candidate-container ;;
-                  esac
-                fi
+                test "$2" = -q
+                case "$(cat "$HOME/stack-state")" in
+                  'old running') echo previous-container ;;
+                  'candidate running') echo candidate-container ;;
+                esac
                 exit 0 ;;
               stop)
                 test "$2" = candidate-container
@@ -357,7 +378,11 @@ class InstallFlowTests(unittest.TestCase):
         """)
         executable(previous / "stop-datacore-local.sh", """
             echo 'stop previous' >> "$HOME/calls"
-            if [ "${LOSE_DESKTOP_AT_SHUTDOWN:-0}" = 1 ]; then touch "$HOME/desktop-lost"; exit 1; fi
+            if [ "${LOSE_COLIMA_AT_SHUTDOWN:-0}" = 1 ]; then touch "$HOME/colima-lost"; exit 1; fi
+            if [ "${TEST_COMPOSE_DOWN:-0}" = 1 ]; then
+              test "$(cat "$HOME/stack-state")" = stopped
+              exit 1
+            fi
             echo stopped > "$HOME/stack-state"
         """)
         executable(previous / "start-datacore-local.sh", """
@@ -446,7 +471,7 @@ class InstallFlowTests(unittest.TestCase):
               mkdir -p "$BIN_DIR/lib"
               cp datacore "$BIN_DIR/datacore"
               chmod +x "$BIN_DIR/datacore"
-              cp lib/update-recovery.sh "$BIN_DIR/lib/"
+              cp lib/update-recovery.sh lib/colima.sh "$BIN_DIR/lib/"
             }
             lean_workers() { :; }
             register_clients() { :; }
@@ -860,38 +885,54 @@ class InstallFlowTests(unittest.TestCase):
                     self.assertEqual((self.home / "stack-state").read_text(), "old running\n")
                     self.assertEqual((root / ".pre-update-backup").read_text().splitlines()[0], "preparing")
 
-    def test_update_holds_without_falling_back_when_desktop_is_down_on_first_upgrade(self):
+    def make_desktop_socket(self):
+        path = self.home / ".docker/run/docker.sock"
+        path.parent.mkdir(parents=True)
+        path.touch()
+
+    def test_upgrade_refuses_a_running_desktop_stack_before_starting_colima(self):
         fixture = self.prepare_upgrade()
         root, previous, _, data, _ = fixture
-        desktop = "export TEST_PLATFORM=macos TEST_PROJECT_DAEMON=desktop-daemon"
-        failed = self.run_transactional_startup(
-            fixture, MISSING_CLI, desktop + " TEST_DOCKER_CONTEXT=desktop-linux TEST_DESKTOP_DOWN=1",
-        )
-        marker = root / ".pre-update-backup"
+        self.make_desktop_socket()
+        desktop = "export TEST_PLATFORM=macos TEST_COLIMA_DOWN=1 TEST_DESKTOP_RUNNING=1"
+        failed = self.run_transactional_startup(fixture, MISSING_CLI, desktop)
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("[update_runtime_unavailable]", failed.stderr)
-        self.assertIn("Start Docker Desktop", failed.stderr)
-        self.assertIn("then run: datacore update", failed.stderr)
-        hold = marker.read_text()
-        self.assertEqual(hold.splitlines()[0], "runtime-pending")
-        self.assertFalse((self.home / "docker-actions").exists())
-        self.assertIn("[rollback_recovery_pending]", self.run_recovery_cli("start").stderr)
-
-        colima = desktop + " TEST_DOCKER_CONTEXT=colima TEST_OTHER_CONTEXT=desktop-linux"
-        retried = self.run_transactional_startup(fixture, MISSING_CLI, colima + " TEST_DESKTOP_DOWN=1", via_cli=True)
-        self.assertIn("[update_runtime_unavailable]", retried.stderr)
-        self.assertEqual(marker.read_text().splitlines()[0], "runtime-pending")
+        self.assertIn("[docker_desktop_stack_running]", failed.stderr)
+        self.assertIn("Stop and remove that stack in Docker Desktop", failed.stderr)
         self.assertFalse((self.home / "calls").exists())
-        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+        self.assertFalse((self.home / "docker-routing").exists())
+        probes = (self.home / "desktop-probes").read_text().splitlines()
+        self.assertEqual(probes, ["ps -q --filter label=com.docker.compose.project=datacore-local"])
         self.assertEqual((root / "current").resolve(), previous.resolve())
+        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
 
-        # The selected context is still Colima. Read-only discovery finds the owner once Desktop returns.
-        recovered = self.run_transactional_startup(fixture, BLOCKING, colima, via_cli=True)
-        self.assert_failure_hold(recovered, fixture)
-        self.assertEqual(marker.read_text().splitlines()[8:], [
-            "desktop-linux", "unix:///fixture/.docker/desktop/docker.sock", "desktop-daemon", "Docker Desktop",
-        ])
-        self.assertNotIn("start colima", (self.home / "calls").read_text())
+        # A stopped Desktop stack does not prevent retry. Desktop is only queried.
+        retried = self.run_transactional_startup(
+            fixture, MISSING_CLI, "export TEST_PLATFORM=macos TEST_COLIMA_DOWN=1", via_cli=True,
+        )
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn("start colima", (self.home / "calls").read_text())
+        self.assertEqual(set((self.home / "desktop-probes").read_text().splitlines()), set(probes))
+        self.assertFalse((root / ".pre-update-backup").exists())
+
+    def test_macos_upgrade_after_compose_down_uses_only_colima(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, data, _ = fixture
+        (self.home / "stack-state").write_text("stopped\n")
+        result = self.run_transactional_startup(
+            fixture, MISSING_CLI,
+            "export TEST_PLATFORM=macos TEST_DOCKER_CONTEXT=default TEST_COMPOSE_DOWN=1 "
+            "DOCKER_CONTEXT=default DOCKER_HOST=unix:///elsewhere.sock",
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Saved pre-update backup", result.stdout)
+        self.assertIn("Checking for running project containers on Colima", result.stdout)
+        self.assertFalse((self.home / "desktop-probes").exists())
+        routes = (self.home / "docker-routing").read_text().splitlines()
+        self.assertTrue(routes)
+        self.assertTrue(all(line.startswith("colima ") for line in routes), routes)
+        self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
+        self.assertFalse((root / ".pre-update-backup").exists())
 
     def test_update_refuses_backup_while_postgres_still_has_a_writer(self):
         fixture = self.prepare_upgrade()
@@ -906,7 +947,9 @@ class InstallFlowTests(unittest.TestCase):
         marker = root / ".pre-update-backup"
         state = marker.read_text()
         self.assertEqual(state.splitlines()[0], "preparing")
-        self.assertEqual(state.splitlines()[10], "linux-daemon")
+        self.assertEqual(state.splitlines()[7:], [
+            "update-runtime-v2", "linux", "default", "unix:///var/run/docker.sock", "linux-daemon",
+        ])
         recovered = self.run_recovery_cli("recover")
         self.assertIn("[update_backup_failed]", recovered.stderr)
         self.assertIn("datacore update", recovered.stderr)
@@ -923,46 +966,48 @@ class InstallFlowTests(unittest.TestCase):
         self.assertNotIn("start previous", (self.home / "calls").read_text())
         self.assertFalse(marker.exists())
 
-    def test_update_holds_when_the_recorded_daemon_disappears_during_shutdown(self):
+    def test_update_holds_when_colima_disappears_during_shutdown(self):
         fixture = self.prepare_upgrade()
         root, previous, _, data, _ = fixture
         result = self.run_transactional_startup(
-            fixture, MISSING_CLI,
-            "export TEST_PLATFORM=macos TEST_DOCKER_CONTEXT=desktop-linux LOSE_DESKTOP_AT_SHUTDOWN=1",
+            fixture, MISSING_CLI, "export TEST_PLATFORM=macos LOSE_COLIMA_AT_SHUTDOWN=1",
         )
         marker = root / ".pre-update-backup"
         state = marker.read_text()
         self.assertEqual(state.splitlines()[0], "preparing")
-        self.assertEqual(state.splitlines()[10], "desktop-daemon")
-        recovered = self.run_recovery_cli("recover", setup="export TEST_PLATFORM=macos DOCKER_CONTEXT=colima")
+        self.assertEqual(state.splitlines()[7:], ["update-runtime-v2", "macos"])
+        recovered = self.run_recovery_cli("recover", setup="export TEST_PLATFORM=macos FAIL_COLIMA=1")
         for outcome in (result, recovered):
             self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
-            self.assertIn("[update_runtime_unavailable]", outcome.stderr)
-            self.assertIn("Start Docker Desktop", outcome.stderr)
-            self.assertIn("then run: datacore update", outcome.stderr)
+            self.assertIn("[colima_unavailable]", outcome.stderr)
+            self.assertIn("Run: env -u COLIMA_HOME colima start --profile default --activate=false", outcome.stderr)
         self.assertEqual(marker.read_text(), state)
         self.assertEqual((root / "current").resolve(), previous.resolve())
-        self.assertEqual((self.home / "calls").read_text().splitlines(), ["stop previous"])
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["stop previous", "start colima"])
         self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
 
     def test_legacy_marker_directs_users_to_keep_the_files_and_report_the_path(self):
         fixture = self.prepare_upgrade()
         root, _, _, _, _ = fixture
-        archive = self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING), fixture)
+        macos = "export TEST_PLATFORM=macos"
+        archive = self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, macos), fixture)
         marker = root / ".pre-update-backup"
         legacy = "\n".join(marker.read_text().splitlines()[:7]) + "\n"
-        marker.write_text(legacy)
         (root / "bin/lib/update-startup.sh").unlink()
-        actions = self.home / "docker-actions"
-        before = actions.read_text()
-        for result in (self.run_recovery_cli("recover"), self.run_transactional_startup(fixture, MISSING_CLI, via_cli=True)):
-            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-            self.assertIn("[rollback_state_invalid]", result.stderr)
-            self.assertIn("Keep the recovery marker and the pre-update archive", result.stderr)
-            self.assertIn("Leave the Datacore stack stopped", result.stderr)
-            self.assertIn(f"Open an issue in this repository and include the recovery marker path: {marker}", result.stderr)
-        self.assertEqual(actions.read_text(), before)
-        self.assertEqual(marker.read_text(), legacy)
+        routes = self.home / "docker-routing"
+        before = routes.read_text()
+        for contents in (legacy, legacy + "docker-endpoint-v1\ndesktop-linux\n"
+                         "unix:///fixture/.docker/run/docker.sock\ndesktop-daemon\nDocker Desktop\n"):
+            marker.write_text(contents)
+            for result in (self.run_recovery_cli("recover", setup=macos),
+                           self.run_transactional_startup(fixture, MISSING_CLI, macos, via_cli=True)):
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("[rollback_state_invalid]", result.stderr)
+                self.assertIn("Keep the recovery marker and the pre-update archive", result.stderr)
+                self.assertIn("Leave the Datacore stack stopped", result.stderr)
+                self.assertIn(f"Open an issue in this repository and include the recovery marker path: {marker}", result.stderr)
+            self.assertEqual(routes.read_text(), before)
+            self.assertEqual(marker.read_text(), contents)
         self.assertTrue(archive.exists())
 
     def test_update_refuses_to_snapshot_another_compose_project(self):
@@ -1064,66 +1109,57 @@ class InstallFlowTests(unittest.TestCase):
             self.assertTrue(loaded.exists())
         self.assertEqual((self.home / "calls").read_text(), calls)
 
-    def test_update_and_recover_require_colima_before_processing_the_hold(self):
+    def test_update_and_recover_start_colima_for_an_existing_hold(self):
         fixture = self.prepare_upgrade()
-        colima = "export TEST_PLATFORM=macos TEST_DOCKER_CONTEXT=colima"
-        self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, colima), fixture)
+        macos = "export TEST_PLATFORM=macos"
+        self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, macos), fixture)
         calls = self.home / "calls"
-        down = colima + " TEST_COLIMA_DOWN=1"
+        down = macos + " TEST_COLIMA_DOWN=1"
         start = calls.read_text().splitlines()
-        failed = self.run_recovery_cli("recover", setup=down)
+        failed = self.run_recovery_cli("recover", setup=down + " FAIL_COLIMA=1")
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("[update_runtime_unavailable]", failed.stderr)
-        self.assertIn("Start Colima", failed.stderr)
-        self.assertIn("'colima start'", failed.stderr)
-        failed_update = self.run_transactional_startup(fixture, MISSING_CLI, down, via_cli=True)
-        self.assertEqual(failed_update.returncode, 1, failed_update.stdout + failed_update.stderr)
-        self.assertIn("[update_runtime_unavailable]", failed_update.stderr)
-        self.assertEqual(calls.read_text().splitlines(), start)
+        self.assertIn("[colima_unavailable]", failed.stderr)
+        self.assertIn("Run: env -u COLIMA_HOME colima start --profile default --activate=false", failed.stderr)
+        self.assertEqual(calls.read_text().splitlines()[len(start):], ["start colima"])
 
-        self.assert_failure_hold(self.run_recovery_cli("recover", setup=colima), fixture)
-        self.assertEqual(calls.read_text().splitlines()[len(start):], ["stop candidate"])
+        self.assert_failure_hold(self.run_recovery_cli("recover", setup=down), fixture)
+        self.assertEqual(calls.read_text().splitlines()[len(start):],
+                         ["start colima", "start colima", "stop candidate"])
 
-        result = self.run_transactional_startup(fixture, MISSING_CLI, colima, via_cli=True)
+        (self.home / "runtime-started").unlink()
+        result = self.run_transactional_startup(fixture, MISSING_CLI, down, via_cli=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("start colima", calls.read_text())
+        self.assertEqual(calls.read_text().splitlines().count("start colima"), 3)
+        self.assertFalse((self.home / "desktop-probes").exists())
 
-    def test_update_and_recover_bind_to_original_docker_desktop_daemon(self):
+    def test_update_and_recover_refuse_desktop_before_processing_an_existing_hold(self):
         fixture = self.prepare_upgrade()
         root, _, _, data, _ = fixture
-        desktop = "export TEST_PLATFORM=macos TEST_DOCKER_CONTEXT=desktop-linux"
-        result = self.run_transactional_startup(fixture, MISSING_CLI, desktop + " CRASH_AT=candidate-launching")
+        macos = "export TEST_PLATFORM=macos"
+        result = self.run_transactional_startup(fixture, MISSING_CLI, macos + " CRASH_AT=candidate-launching")
         self.assertEqual(result.returncode, -9, result.stderr)
         (root / ".install-lock").rmdir()
         marker = root / ".pre-update-backup"
         state = marker.read_text()
-        self.assertEqual(state.splitlines()[8:], [
-            "desktop-linux", "unix:///fixture/.docker/desktop/docker.sock", "desktop-daemon", "Docker Desktop",
-        ])
-        calls = self.home / "calls"
-        actions = self.home / "docker-actions"
-        before = (calls.read_text(), actions.read_text())
-        colima = "export TEST_PLATFORM=macos DOCKER_CONTEXT=colima TEST_PROJECT_DAEMON=desktop-daemon"
-        for override in ("TEST_DESKTOP_DOWN=1", "TEST_DESKTOP_DAEMON_ID=replacement-daemon",
-                         "TEST_DESKTOP_ENDPOINT=unix:///fixture/.colima/default/docker.sock"):
-            with self.subTest(override=override):
-                setup = colima + " " + override
-                recovered = self.run_recovery_cli("recover", setup=setup)
-                retried = self.run_transactional_startup(fixture, MISSING_CLI, setup, via_cli=True)
-                for outcome in (recovered, retried):
-                    self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
-                    self.assertIn("[update_runtime_unavailable]", outcome.stderr)
-                    self.assertIn("Start Docker Desktop", outcome.stderr)
-                self.assertEqual((calls.read_text(), actions.read_text()), before)
-                self.assertEqual(marker.read_text(), state)
-                self.assertEqual((self.home / "stack-state").read_text(), "candidate running\n")
+        self.assertEqual(state.splitlines()[7:], ["update-runtime-v2", "macos"])
+        actions = (self.home / "docker-actions").read_text()
+        self.make_desktop_socket()
+        conflict = macos + " TEST_DESKTOP_RUNNING=1"
+        for outcome in (
+            self.run_recovery_cli("recover", setup=conflict),
+            self.run_transactional_startup(fixture, MISSING_CLI, conflict, via_cli=True),
+        ):
+            self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
+            self.assertIn("[docker_desktop_stack_running]", outcome.stderr)
+        self.assertEqual((self.home / "docker-actions").read_text(), actions)
+        self.assertEqual(marker.read_text(), state)
+        self.assertEqual((self.home / "stack-state").read_text(), "candidate running\n")
 
         retried = self.run_transactional_startup(
-            fixture, MISSING_CLI, colima + " FAIL_CANDIDATE_STOP=1", via_cli=True,
+            fixture, MISSING_CLI, macos + " TEST_DESKTOP_DOWN=1 FAIL_CANDIDATE_STOP=1", via_cli=True,
         )
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
-        self.assertIn("stop candidate container", calls.read_text())
-        self.assertTrue(all(line.startswith("desktop-daemon ") for line in actions.read_text().splitlines()))
+        self.assertIn("stop candidate container", (self.home / "calls").read_text())
         self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
         self.assertFalse(marker.exists())
 
@@ -1148,6 +1184,8 @@ class InstallFlowTests(unittest.TestCase):
         self.assertTrue(loaded.exists())
         self.assertTrue(plist.exists())
         self.assertFalse(saved.exists())
+        self.assertEqual((self.home / "plist-changes").read_text().splitlines(),
+                         ["login wrapper", "login start verb"] * 2)
 
     def test_previous_readiness_failure_keeps_hold_and_retries_without_restoring_again(self):
         fixture = self.prepare_upgrade()
@@ -1307,6 +1345,38 @@ start_stack
         self.assertIn("Skipping the pre-update backup because the install has no existing data", result.stdout)
         self.assertFalse((self.home / "install/backups").exists())
         self.assertEqual((self.home / "calls").read_text().splitlines(), ["callback"])
+
+    def test_fresh_macos_installer_starts_colima_and_enters_the_bundle_on_colima(self):
+        root, _, target, _, executable = self.prepare_upgrade()
+        (root / "current").unlink()
+        executable(target / "install-datacore-local.sh", """
+            docker ps -q --filter label=com.docker.compose.project=datacore-local
+            sh -eu "$DATACORE_LOCAL_EDITION_STARTUP_GATE"
+        """)
+        self.pack_bundle(target)
+        result = shell(self.installer_with_local_bundle() + """
+PATH="$HOME:$PATH"; export PATH
+SELF_DIR=$PWD
+export TEST_PLATFORM=macos TEST_COLIMA_DOWN=1 DOCKER_CONTEXT=default DOCKER_HOST=unix:///elsewhere.sock
+detect_platform() { PLATFORM_OS=macos; }
+ensure_bun() { :; }
+accept_eula() { :; }
+prepare_env() { :; }
+set_runtime_url() { :; }
+startup_gate_functions() { printf '%s\n' 'check_startup() { echo callback >> "$HOME/calls"; }'; }
+install_login_agent() { :; }
+lean_workers() { :; }
+register_clients() { :; }
+summarise_projects() { :; }
+print_summary() { :; }
+main "$@"
+""", self.home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["start colima", "callback"])
+        self.assertTrue((root / "bin/lib/colima.sh").exists())
+        self.assertTrue(all(line.startswith("colima ")
+                            for line in (self.home / "docker-routing").read_text().splitlines()))
+        self.assertFalse((self.home / "desktop-probes").exists())
 
     def prepare_desktop_merge(self, *, version="0.1.96", symlink_versions=False):
         root = self.home / "install"

@@ -86,9 +86,11 @@ candidate takes over. Same-version reinstalls use the same backup path. A fresh 
 no data skips the backup. The installer keeps the three most recent pre-update archives under
 `<install-root>/backups/`, including the archive in use.
 
-An update first identifies the Docker daemon that owns the previous stack. If the installer
-cannot verify the daemon, shutdown, or the backup, it holds starts and reports what to fix before
-running `datacore update` again. After a verified backup, a failure before the candidate launches
+On macOS an update uses the default Colima profile and checks Docker Desktop for a running
+Datacore stack. With Colima reachable, an empty list of running project containers counts as
+stopped, including after `docker compose down`. If the installer cannot verify the runtime,
+shutdown, or the backup, it holds starts and reports what to fix before running `datacore update`
+again. After a verified backup, a failure before the candidate launches
 can restart the previous version with its existing data. After a crash, `datacore recover` uses
 the recorded phase to restart the previous version, finish a committed update, or stop an
 uncommitted candidate.
@@ -120,9 +122,29 @@ empty lock directory with `rmdir`, then run `datacore recover`.
 
 ## What you need first
 
-**Docker.** That is the only prerequisite. If you have [colima](https://github.com/abiosoft/colima)
-installed but stopped, the installer starts it for you. If you have no container runtime at all,
-the installer prints the one command to install one and stops.
+On **macOS**, Datacore Local Edition requires the Docker CLI and the default Docker profile of
+[Colima](https://github.com/abiosoft/colima). Docker Desktop is unsupported.
+
+```sh
+brew install colima docker
+env -u COLIMA_HOME colima start --profile default --activate=false
+```
+
+The installer and `datacore start` start Colima if needed. They use the `colima` Docker context
+regardless of the active Docker context or `DOCKER_HOST`. On **Linux**, use native Docker Engine.
+
+### Move an existing macOS install from Docker Desktop to Colima
+
+1. While Docker Desktop is running, stop the Datacore stack there and remove its containers.
+   You can use the Docker Desktop UI or run `docker --context desktop-linux compose down` from
+   the installed bundle directory. Keep the existing data directory and any backups. Leave
+   volume deletion disabled and disable any old startup job that could recreate the Desktop
+   stack. Do this even if Docker Desktop is currently shut down, before starting with Colima.
+2. Install and start Colima using the commands above, then run the updated installer against
+   the same install root. The installer keeps the existing Datacore data directory.
+
+`[docker_desktop_stack_running]` means you must complete step 1 before retrying. Docker Desktop can
+stay installed once it has no running Datacore stack.
 
 You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
 scripts run on bun; if your machine has none, the installer puts a private copy in

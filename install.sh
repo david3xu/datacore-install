@@ -66,6 +66,7 @@ fi
 # before any of them run, not only when .env is written.
 DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
 BIN_DIR="$INSTALL_ROOT/bin"
+COLIMA_LIB="$BIN_DIR/lib/colima.sh"
 
 # The bundle's own scripts run on bun, so a machine with only Docker cannot start Datacore.
 # The installer provisions a private copy rather than asking the user to install a toolchain.
@@ -279,7 +280,7 @@ cleanup_install() {
       read_update_state || invalid_update_state
       # No restart is safe before shutdown and the snapshot are verified.
       case "$UPDATE_PHASE" in runtime-pending|preparing) exit 0 ;; esac
-      bind_update_runtime
+      require_update_runtime
       resume_update
     ) || true
   fi
@@ -345,10 +346,13 @@ prepare_pending_update() {
   RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
   [ -f "$RECOVERY_LIB" ] || check_recovery_pending
   . "$RECOVERY_LIB"
-  command -v bind_update_runtime >/dev/null 2>&1 ||
-    die "[rollback_state_invalid] The installed recovery helper cannot verify the original Docker daemon." \
-      "Keep the recovery marker and backup for inspection."
-  require_update_state
+  if ! command -v require_update_state_v2 >/dev/null 2>&1; then
+    if command -v invalid_update_state >/dev/null 2>&1; then invalid_update_state; fi
+    die "[rollback_state_invalid] Could not use the recovery state at $UPDATE_STATE." \
+      "Keep the recovery marker and the pre-update archive. Leave the Datacore stack stopped." \
+      "Open an issue in this repository and include the recovery marker path: $UPDATE_STATE"
+  fi
+  require_update_state_v2
   case "$UPDATE_PHASE" in runtime-pending|preparing) return 0 ;; esac
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   case "$UPDATE_PHASE" in
@@ -387,53 +391,28 @@ require_fix_forward_version() {
     die "[update_requires_fix_forward] Use a release at least as new as ${UPDATE_RETRY_FLOOR##*/}."
 }
 
-probe_update_daemon() (
-  export_update_docker_context "$1" "$2"
-  _probe_info=$(docker info --format '{{.ID}}|{{.OperatingSystem}}' 2>/dev/null) &&
-    [ -n "${_probe_info%%|*}" ] || exit 1
-  _probe_containers=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>/dev/null) || exit 1
-  if [ -n "$_probe_containers" ]; then printf '%s\n' "$_probe_info"; fi
-)
-
-find_previous_runtime() {
-  _selected_context=$(docker context show 2>/dev/null) && [ -n "$_selected_context" ] || return 1
-  _selected_endpoint=$(update_docker_endpoint "$_selected_context") && [ -n "$_selected_endpoint" ] || return 1
-  # An empty list from a different daemon cannot establish that the old stack stopped.
-  # If the selected daemon is unreachable, ask the user to bring it back before probing others.
-  _owner_info=$(probe_update_daemon "$_selected_context" "$_selected_endpoint") || return 1
-  _owner_context=$_selected_context
-  _owner_endpoint=$_selected_endpoint
-  _contexts=$(docker context ls --format '{{.Name}}' 2>/dev/null) || return 1
-  while IFS= read -r _context; do
-    [ -n "$_context" ] && [ "$_context" != "$_selected_context" ] || continue
-    _endpoint=$(DOCKER_HOST= update_docker_endpoint "$_context") && [ -n "$_endpoint" ] || continue
-    _info=$(probe_update_daemon "$_context" "$_endpoint") && [ -n "$_info" ] || continue
-    # Multiple contexts can point to a single daemon.
-    if [ -n "$_owner_info" ] && [ "${_owner_info%%|*}" != "${_info%%|*}" ]; then
-      _owner_problem="Compose project '$COMPOSE_PROJECT' has containers on more than one Docker daemon. Identify which daemon owns this install and open an issue in this repository with the recovery marker path: $UPDATE_STATE"
-      return 1
-    fi
-    if [ -z "$_owner_info" ]; then
-      _owner_info=$_info
-      _owner_context=$_context
-      _owner_endpoint=$_endpoint
-    fi
-  done <<CONTEXTS
-$_contexts
-CONTEXTS
-  [ -n "$_owner_info" ] || return 1
-  UPDATE_DOCKER_CONTEXT=$_owner_context
-  UPDATE_DOCKER_ENDPOINT=$_owner_endpoint
-  UPDATE_DOCKER_ID=${_owner_info%%|*}
-  UPDATE_DOCKER_RUNTIME=$(update_docker_runtime "$_owner_context" "$_owner_endpoint" "${_owner_info#*|}")
+prepare_native_update_runtime() {
+  if UPDATE_DOCKER_CONTEXT=$(docker context show 2>/dev/null) && [ -n "$UPDATE_DOCKER_CONTEXT" ] &&
+    UPDATE_DOCKER_ENDPOINT=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ -n "$UPDATE_DOCKER_ENDPOINT" ] &&
+    UPDATE_DOCKER_ID=$(docker info --format '{{.ID}}' 2>/dev/null) && [ -n "$UPDATE_DOCKER_ID" ]; then
+    return
+  fi
+  UPDATE_PHASE=runtime-pending
+  UPDATE_DOCKER_CONTEXT='' UPDATE_DOCKER_ENDPOINT='' UPDATE_DOCKER_ID=''
+  write_update_phase "$UPDATE_PHASE" ||
+    die "[rollback_state_failed] Could not record the runtime hold at $UPDATE_STATE. Repair access to the marker path, then run: datacore update"
+  die "[update_runtime_unavailable] Could not reach Docker Engine for Compose project '$COMPOSE_PROJECT'." \
+    "Datacore startup is on hold at $UPDATE_STATE. Start Docker Engine, then run: datacore update"
 }
 
 prepare_previous_runtime() {
-  if [ -n "${UPDATE_DOCKER_ID:-}" ]; then
+  if [ -n "$UPDATE_RETRY_FLOOR" ]; then
     require_update_runtime
-    if [ -z "$UPDATE_RETRY_FLOOR" ]; then
-      begin_update_preparation
-    fi
+    return
+  fi
+  if update_pending && [ "$UPDATE_PHASE" = preparing ]; then
+    require_update_runtime
+    begin_update_preparation
     return
   fi
   DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
@@ -447,32 +426,12 @@ prepare_previous_runtime() {
   COMPOSE_PROJECT=$_old_project
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
 
-  _owner_problem=''
-  _selected_context=''
-  _selected_endpoint=''
-  if ! find_previous_runtime; then
-    UPDATE_PHASE=runtime-pending
-    UPDATE_DOCKER_CONTEXT='' UPDATE_DOCKER_ENDPOINT='' UPDATE_DOCKER_ID='' UPDATE_DOCKER_RUNTIME=''
-    write_update_phase "$UPDATE_PHASE" ||
-      die "[rollback_state_failed] Could not record the runtime hold at $UPDATE_STATE. Repair access to the marker path, then run: datacore update"
-    suspend_update_login_agent ||
-      warn "Could not disarm the macOS login agent. Disable the Datacore login agent before starting its Docker runtime."
-    case "$_selected_context:$_selected_endpoint" in
-      desktop-linux:*|*:*/.docker/desktop/*) _start_hint="Start Docker Desktop if it hosted this install." ;;
-      colima:*|colima-*:*) _start_hint="Start Colima if it hosted this install." ;;
-      *) _start_hint="Start the Docker runtime that hosted this install." ;;
-    esac
-    die "[update_runtime_unavailable] Could not verify the Docker daemon for the previous Compose project '$COMPOSE_PROJECT'." \
-      "Datacore startup is on hold at $UPDATE_STATE." \
-      "${_owner_problem:-$_start_hint Select its original Docker context, then run: datacore update}"
-  fi
-  # The original daemon can disappear during preflight too. Persist the hold
-  # before binding the daemon again or using it for any further work.
+  if [ "$PLATFORM_OS" = linux ]; then prepare_native_update_runtime; fi
   mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME. Repair access, then run: datacore update"
   DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) ||
     die "[update_backup_failed] Could not resolve the data directory. Repair DATACORE_HOME in $PREVIOUS_DIR/.env, then run: datacore update"
   begin_update_preparation
-  bind_update_runtime
+  activate_update_runtime
   report_container_host
 }
 
@@ -579,8 +538,12 @@ backup_before_update() {
 
   UPDATE_ACTIVE=1
   require_update_runtime
-  stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1 ||
-    { require_update_runtime; recovery_failed update_backup_failed "Could not stop the previous stack. Stop Compose project '$COMPOSE_PROJECT' on the recorded Docker daemon."; }
+  if ! stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1; then
+    require_update_runtime
+    [ "$PLATFORM_OS" = macos ] ||
+      recovery_failed update_backup_failed "Could not stop the previous stack. Stop Compose project '$COMPOSE_PROJECT' on the recorded Docker daemon."
+    warn "The stop helper failed. Checking for running project containers on Colima. See $RECOVERY_LOG."
+  fi
   list_running_update_containers && [ -z "$_running" ] ||
     recovery_failed update_backup_failed "Could not confirm shutdown. Verify that all containers in Compose project '$COMPOSE_PROJECT' are stopped on the recorded Docker daemon."
   _has_database=0
@@ -805,13 +768,20 @@ prepare_upgrade_guard() {
   UPDATE_DOCKER=$(command -v docker) || die "Could not locate Docker for the update."
   UPDATE_DOCKER_COMPOSE=$(command -v docker-compose || true)
   UPDATE_CANDIDATE="$BUNDLE_DIR"
-  export UPDATE_DOCKER UPDATE_DOCKER_COMPOSE UPDATE_CANDIDATE INSTALL_ROOT RECOVERY_LIB UPDATE_STATE
+  export UPDATE_DOCKER UPDATE_DOCKER_COMPOSE UPDATE_CANDIDATE INSTALL_ROOT RECOVERY_LIB UPDATE_STATE PLATFORM_OS COLIMA_LIB
   mkdir "$TMP/update-bin"
   cat > "$TMP/update-bin/docker" <<'GUARD'
 #!/bin/sh
 set -eu
 
 die() { printf '%s\n' "$@" >&2; exit 1; }
+
+if [ "$PLATFORM_OS" = macos ]; then
+  . "$COLIMA_LIB"
+  select_colima_context
+  # Runtime checks can call the real CLI without entering this guard again.
+  docker() { "$UPDATE_DOCKER" "$@"; }
+fi
 
 guard_start() {
   while [ "$#" -gt 0 ]; do
@@ -903,8 +873,10 @@ start_stack() {
     require_update_runtime
     prepare_upgrade_guard
     _start_path="$TMP/update-bin:$PATH"
+  else
+    if [ "${PLATFORM_OS:-}" = macos ]; then require_colima_runtime "$COMPOSE_PROJECT"; fi
+    point_current_at "$BUNDLE_DIR"
   fi
-  if [ -z "$PREVIOUS_DIR" ]; then point_current_at "$BUNDLE_DIR"; fi
   if [ "$_cmd" != ./start-datacore-local.sh ]; then
     # The callback runs before promotion. Record its result in this run's temp
     # directory and publish candidate-ready only after the bundle commits.
@@ -1041,33 +1013,34 @@ point_current_at() {
     die "$_current does not resolve to $_target."
 }
 
-# every container lives in a Linux VM, and colima can run several profiles at once, each with its
-# own Datacore and its own forwarded host ports. Name the one being installed into, so landing in
-# the wrong VM is visible on the first screen instead of surfacing later as an auth failure.
 container_host_desc() {
-  _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
+  if [ "$PLATFORM_OS" = macos ]; then
+    _chd_ctx=colima
+  else
+    _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
+  fi
   _chd_os=$(docker info --format '{{.OperatingSystem}}/{{.Architecture}}' 2>/dev/null) || _chd_os=""
   if [ -n "$_chd_ctx" ] && [ -n "$_chd_os" ]; then printf "'%s' (%s)" "$_chd_ctx" "$_chd_os"
   elif [ -n "$_chd_os" ]; then printf '%s' "$_chd_os"
   else printf 'unknown'; fi
 }
 
-docker_install_hint() {
-  if [ "$PLATFORM_OS" = macos ]; then
-    printf 'Install one of these, then run this installer again:\n\n  brew install colima docker && colima start\n\nor install Docker Desktop from https://docker.com/products/docker-desktop\n'
-  else
-    printf 'Install Docker Engine, then run this installer again:\n\n  https://docs.docker.com/engine/install/\n'
-  fi
-}
-
-# "macos/arm64" describes this machine. It does not describe where the containers go: on macOS
 report_container_host() {
   _rch=$(container_host_desc)
   [ "$_rch" = unknown ] || ok "containers run in $_rch"
 }
 
 ensure_container_runtime() {
-  command -v docker >/dev/null 2>&1 || die "No container runtime found." "$(docker_install_hint)"
+  if [ "$PLATFORM_OS" = macos ]; then
+    . "$COLIMA_LIB"
+    ensure_colima_runtime "$COMPOSE_PROJECT"
+    ok "Colima is running"
+    report_container_host
+    return
+  fi
+
+  command -v docker >/dev/null 2>&1 ||
+    die "No container runtime found." "Install Docker Engine, then retry: https://docs.docker.com/engine/install/"
   if docker info >/dev/null 2>&1; then ok "container runtime is running"; report_container_host; return; fi
 
   # A fresh Docker Engine install leaves the socket root-owned, so the daemon is running and the
@@ -1081,18 +1054,6 @@ ensure_container_runtime() {
 
 (Docker's own post-install step: https://docs.docker.com/engine/install/linux-postinstall/)" ;;
   esac
-  if command -v colima >/dev/null 2>&1; then
-    info "colima is installed but not running — starting it (this takes a minute)"
-    colima start >/dev/null 2>&1 || die "colima failed to start." "Run 'colima start' yourself to see why."
-    docker info >/dev/null 2>&1 || die "Docker is still unreachable after starting Colima." \
-      "Start the original runtime (open Docker Desktop or run 'colima start' for the original Colima profile) and select its Docker context, then retry."
-    ok "started colima"
-    report_container_host
-    return
-  fi
-  if [ "$PLATFORM_OS" = macos ]; then
-    die "Docker is installed but its daemon is not reachable." "Open Docker Desktop, then retry."
-  fi
   die "Docker is installed but its daemon is not reachable." "Run 'sudo systemctl start docker', then retry."
 }
 
@@ -1498,7 +1459,7 @@ register_clients() {
 # The front door is three files: the `datacore` dispatcher and the two lib scripts it execs for
 # `provider` and `worker`. Installing only the dispatcher leaves those verbs dead, so place all
 # three. Prefer siblings of this script (local run / dev); otherwise take them from the release.
-CLI_FILES="datacore lib/provider.sh lib/worker.sh lib/project.sh lib/report.sh lib/connect.sh lib/uninstall.sh lib/uninstall-desktop-entry.py lib/install-desktop-entry.py lib/update-recovery.sh"
+CLI_FILES="datacore lib/provider.sh lib/worker.sh lib/project.sh lib/report.sh lib/connect.sh lib/uninstall.sh lib/uninstall-desktop-entry.py lib/install-desktop-entry.py lib/update-recovery.sh lib/colima.sh"
 
 install_command() {
   mkdir -p "$BIN_DIR/lib"
@@ -1526,15 +1487,13 @@ install_command() {
     _url="$_rel/$_name"
     _want=$(grep " $_name\$" "${SUMS_FILE:-/dev/null}" 2>/dev/null | head -1 | cut -d' ' -f1 || true)
     if [ -z "$_want" ]; then
-      case "$_name" in
-        datacore|worker.sh|install-desktop-entry.py)
+      case "$_name:${PLATFORM_OS:-}" in
+        datacore:*|worker.sh:*|install-desktop-entry.py:*|colima.sh:macos)
           die "this release does not include $_name, which the installer needs"
           ;;
-        *)
-          _missing="${_missing:+$_missing, }$_name"
-          continue
-          ;;
       esac
+      _missing="${_missing:+$_missing, }$_name"
+      continue
     fi
     if ! fetch "$_url" "$CLI_STAGE/$_f"; then
       die "Could not download $_name from $_url." \
@@ -1551,7 +1510,7 @@ install_command() {
   chmod +x "$CLI_STAGE/datacore"
   if [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
     [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
-      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v export_update_docker_context >/dev/null 2>&1 ) &&
+      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v require_update_state_v2 >/dev/null 2>&1 ) &&
       DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
         grep -qF '[--restore-backup]' ||
       die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
@@ -1716,7 +1675,7 @@ main() {
   step "Checking your machine";      detect_platform
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
-    step "Checking the recorded runtime"
+    step "Checking the update runtime"
     prepare_pending_update
   fi
   step "Downloading";                download_and_verify
@@ -1728,8 +1687,10 @@ main() {
   require_fix_forward_version
   if [ -z "$PREVIOUS_DIR" ]; then
     backup_before_update
-    step "Preparing the runtime";   ensure_container_runtime
-    ensure_bun
+    if [ "$PLATFORM_OS" != macos ]; then
+      step "Preparing the runtime";   ensure_container_runtime
+      ensure_bun
+    fi
   fi
   step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
@@ -1738,11 +1699,15 @@ main() {
     info "Staged $BUNDLE_DIR. The previous version remains selected. Run datacore update to activate a new bundle."
     return
   fi
+  if [ -z "$PREVIOUS_DIR" ] && [ "$PLATFORM_OS" = macos ]; then
+    step "Preparing the runtime";     ensure_container_runtime
+    ensure_bun
+  fi
   if [ -n "$PREVIOUS_DIR" ]; then
     RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
     [ -f "$RECOVERY_LIB" ] || die "[update_recovery_unavailable] The recovery helper is missing."
     . "$RECOVERY_LIB"
-    command -v export_update_docker_context >/dev/null 2>&1 ||
+    command -v require_update_state_v2 >/dev/null 2>&1 ||
       die "[update_recovery_unavailable] This release ships an incompatible recovery helper."
     step "Checking the previous stack's runtime"
     prepare_previous_runtime

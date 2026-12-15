@@ -20,7 +20,7 @@ update_bundle_data_home() {
 }
 
 sync_recovery_path() {
-  # Runtime discovery can fail before Linux can fetch its private Bun copy.
+  # Runtime preparation can fail before the installer fetches its private Bun copy.
   case "${UPDATE_PHASE:-}" in
     runtime-pending|preparing) if ! command -v bun >/dev/null 2>&1; then sync; return; fi ;;
   esac
@@ -45,9 +45,13 @@ write_update_phase() (
   umask 077
   state_tmp=$(mktemp "$UPDATE_STATE.XXXXXXXX") || exit 1
   trap 'rm -f "$state_tmp"' EXIT
-  printf '%s\n' "$1" "$PREVIOUS_DIR" "$BUNDLE_DIR" "$DATA_HOME" "$COMPOSE_PROJECT" \
-    "$PRE_UPDATE_BACKUP" "$BACKUP_DIGEST" docker-endpoint-v1 \
-    "$UPDATE_DOCKER_CONTEXT" "$UPDATE_DOCKER_ENDPOINT" "$UPDATE_DOCKER_ID" "$UPDATE_DOCKER_RUNTIME" > "$state_tmp" &&
+  {
+    printf '%s\n' "$1" "$PREVIOUS_DIR" "$BUNDLE_DIR" "$DATA_HOME" "$COMPOSE_PROJECT" \
+      "$PRE_UPDATE_BACKUP" "$BACKUP_DIGEST" update-runtime-v2 "$PLATFORM_OS" &&
+    if [ "$PLATFORM_OS" = linux ]; then
+      printf '%s\n' "$UPDATE_DOCKER_CONTEXT" "$UPDATE_DOCKER_ENDPOINT" "$UPDATE_DOCKER_ID"
+    fi
+  } > "$state_tmp" &&
     sync_recovery_path "$state_tmp" && mv -f "$state_tmp" "$UPDATE_STATE" &&
     sync_recovery_path "$INSTALL_ROOT"
 )
@@ -63,11 +67,15 @@ read_update_state() {
     IFS= read -r COMPOSE_PROJECT &&
     IFS= read -r PRE_UPDATE_BACKUP &&
     IFS= read -r BACKUP_DIGEST &&
-    IFS= read -r _state_format && [ "$_state_format" = docker-endpoint-v1 ] &&
-    IFS= read -r UPDATE_DOCKER_CONTEXT &&
-    IFS= read -r UPDATE_DOCKER_ENDPOINT &&
-    IFS= read -r UPDATE_DOCKER_ID &&
-    IFS= read -r UPDATE_DOCKER_RUNTIME
+    IFS= read -r _state_format && [ "$_state_format" = update-runtime-v2 ] &&
+    IFS= read -r _state_platform && [ "$_state_platform" = "$PLATFORM_OS" ] &&
+    if [ "$PLATFORM_OS" = linux ]; then
+      IFS= read -r UPDATE_DOCKER_CONTEXT &&
+      IFS= read -r UPDATE_DOCKER_ENDPOINT &&
+      IFS= read -r UPDATE_DOCKER_ID
+    fi &&
+    # Reject unexpected fields, including a Docker endpoint in a macOS marker.
+    ! IFS= read -r _extra && [ -z "$_extra" ]
   } < "$UPDATE_STATE" || return 1
   case "$UPDATE_PHASE" in
     runtime-pending|preparing|backup-taken|candidate-launching|candidate-ready|restoring|previous-starting|previous-unhealthy|previous-restored) ;;
@@ -76,11 +84,11 @@ read_update_state() {
   case "$DATA_HOME" in /?*) ;; *) return 1 ;; esac
   [ -n "$PREVIOUS_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ -n "$COMPOSE_PROJECT" ] || return 1
   if [ "$UPDATE_PHASE" = runtime-pending ]; then
-    [ -z "$UPDATE_DOCKER_ID$UPDATE_DOCKER_CONTEXT$UPDATE_DOCKER_ENDPOINT$UPDATE_DOCKER_RUNTIME$PRE_UPDATE_BACKUP$BACKUP_DIGEST" ]
-    return
+    [ "$PLATFORM_OS" = linux ] &&
+      [ -z "$UPDATE_DOCKER_ID$UPDATE_DOCKER_CONTEXT$UPDATE_DOCKER_ENDPOINT$PRE_UPDATE_BACKUP$BACKUP_DIGEST" ]
+  elif [ "$PLATFORM_OS" = linux ]; then
+    [ -n "$UPDATE_DOCKER_CONTEXT" ] && [ -n "$UPDATE_DOCKER_ENDPOINT" ] && [ -n "$UPDATE_DOCKER_ID" ]
   fi
-  case "$UPDATE_DOCKER_RUNTIME" in Colima|'Docker Desktop'|'Docker Engine') ;; *) return 1 ;; esac
-  [ -n "$UPDATE_DOCKER_CONTEXT" ] && [ -n "$UPDATE_DOCKER_ENDPOINT" ] && [ -n "$UPDATE_DOCKER_ID" ]
 }
 
 invalid_update_state() {
@@ -89,10 +97,27 @@ invalid_update_state() {
     "Open an issue in this repository and include the recovery marker path: $UPDATE_STATE"
 }
 
-require_update_state() {
+activate_update_runtime() {
+  if [ "$PLATFORM_OS" = macos ]; then
+    [ -f "$COLIMA_LIB" ] || die "[update_recovery_unavailable] The Colima helper is missing. Re-run the installer to restore it."
+    . "$COLIMA_LIB"
+    ensure_colima_runtime "$COMPOSE_PROJECT"
+  elif [ "$UPDATE_PHASE" != runtime-pending ]; then
+    # Pin the native Docker endpoint during recovery even if the active context changed.
+    unset DOCKER_HOST DOCKER_CONTEXT
+    if [ "$UPDATE_DOCKER_CONTEXT" = default ]; then
+      DOCKER_HOST=$UPDATE_DOCKER_ENDPOINT; export DOCKER_HOST
+    else
+      DOCKER_CONTEXT=$UPDATE_DOCKER_CONTEXT; export DOCKER_CONTEXT
+    fi
+    require_update_runtime
+  fi
+}
+
+require_update_state_v2() {
   read_update_state || invalid_update_state
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
-  if [ "$UPDATE_PHASE" != runtime-pending ]; then bind_update_runtime; fi
+  activate_update_runtime
 }
 
 update_docker_endpoint() {
@@ -103,40 +128,11 @@ update_docker_endpoint() {
   fi
 }
 
-update_docker_runtime() {
-  case "$1:$2:$3" in
-    colima:*|colima-*:*) printf '%s\n' Colima ;;
-    *:*/.colima/*|*:*:Colima*) printf '%s\n' Colima ;;
-    desktop-linux:*|*:*/.docker/desktop/*|*:*:'Docker Desktop'*) printf '%s\n' 'Docker Desktop' ;;
-    *) printf '%s\n' 'Docker Engine' ;;
-  esac
-}
-
-export_update_docker_context() {
-  unset DOCKER_HOST DOCKER_CONTEXT
-  if [ "$1" = default ]; then
-    DOCKER_HOST=$2; export DOCKER_HOST
-  else
-    DOCKER_CONTEXT=$1; export DOCKER_CONTEXT
-  fi
-}
-
-bind_update_runtime() {
-  # Pin the default context's effective socket, or keep the named context for
-  # its TLS settings. The active context in Docker's config may have changed.
-  export_update_docker_context "$UPDATE_DOCKER_CONTEXT" "$UPDATE_DOCKER_ENDPOINT"
-  require_update_runtime
-}
-
-update_runtime_start_hint() {
-  case "$1" in
-    Colima) printf '%s\n' "Start Colima for the original profile with 'colima start' (use --profile for a named profile)." ;;
-    'Docker Desktop') printf '%s\n' "Start Docker Desktop." ;;
-    *) printf '%s\n' "Start Docker Engine on the original host." ;;
-  esac
-}
-
 require_update_runtime() {
+  if [ "$PLATFORM_OS" = macos ]; then
+    require_colima_runtime "$COMPOSE_PROJECT"
+    return
+  fi
   if _endpoint=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ "$_endpoint" = "$UPDATE_DOCKER_ENDPOINT" ] &&
     _daemon_id=$(docker info --format '{{.ID}}' 2>/dev/null) && [ "$_daemon_id" = "$UPDATE_DOCKER_ID" ]; then
     return 0
@@ -145,8 +141,8 @@ require_update_runtime() {
     preparing) _runtime_retry='datacore update' ;;
     *) _runtime_retry="datacore recover${RECOVERY_OPTION:+ $RECOVERY_OPTION}" ;;
   esac
-  die "[update_runtime_unavailable] The recorded $UPDATE_DOCKER_RUNTIME daemon for Docker context '$UPDATE_DOCKER_CONTEXT' is unavailable." \
-    "$(update_runtime_start_hint "$UPDATE_DOCKER_RUNTIME") Restore the recorded endpoint if it changed, then run: $_runtime_retry"
+  die "[update_runtime_unavailable] The recorded Docker Engine for context '$UPDATE_DOCKER_CONTEXT' is unavailable." \
+    "Start Docker Engine, restore the recorded endpoint if it changed, then run: $_runtime_retry"
 }
 
 candidate_promotion_complete() {
@@ -335,8 +331,8 @@ start_restored_version() {
 resume_update() {
   case "$UPDATE_PHASE" in
     runtime-pending)
-      die "[update_runtime_unavailable] The previous stack's Docker daemon still needs to be identified." \
-        "Start the original Docker runtime for Compose project '$COMPOSE_PROJECT' and select its Docker context, then run: datacore update"
+      die "[update_runtime_unavailable] Docker Engine for Compose project '$COMPOSE_PROJECT' is unavailable." \
+        "Start Docker Engine, then run: datacore update"
       ;;
     preparing)
       die "[update_backup_failed] The pre-update backup and shutdown have not been verified." \
@@ -417,16 +413,23 @@ resume_update_login_agent() {
   [ "${PLATFORM_OS:-}" = macos ] || return 0
   login_agent_paths
   if [ -f "$SUSPENDED_PLIST" ]; then
-    _launcher="$INSTALL_ROOT/current/support/launchd/start-datacore-local-login.sh"
-    [ -x "$_launcher" ] && [ ! -e "$LOGIN_PLIST" ] &&
-      plutil -replace ProgramArguments.0 -string "$_launcher" "$SUSPENDED_PLIST" &&
-      mv "$SUSPENDED_PLIST" "$LOGIN_PLIST" &&
-      sync_recovery_path "$LOGIN_PLIST" && sync_recovery_path "$(dirname "$LOGIN_PLIST")" &&
-      sync_recovery_path "$INSTALL_ROOT" || return 1
+    [ ! -e "$LOGIN_PLIST" ] || return 1
+    _rearm_plist=$SUSPENDED_PLIST
+  else
+    [ -f "$LOGIN_PLIST" ] && ! login_agent_loaded || return 0
+    _rearm_plist=$LOGIN_PLIST
   fi
-  [ -f "$LOGIN_PLIST" ] || return 0
-  login_agent_loaded ||
-    { launchctl bootstrap "$LOGIN_DOMAIN" "$LOGIN_PLIST" >/dev/null 2>&1 && login_agent_loaded; }
+  # Rollback can select a bundle whose launcher predates the Colima policy.
+  [ -x "$BIN_DIR/datacore" ] &&
+    plutil -replace ProgramArguments.0 -string "$BIN_DIR/datacore" "$_rearm_plist" &&
+    { plutil -replace ProgramArguments.1 -string start "$_rearm_plist" 2>/dev/null ||
+      plutil -insert ProgramArguments.1 -string start "$_rearm_plist"; } || return 1
+  if [ "$_rearm_plist" = "$SUSPENDED_PLIST" ]; then
+    mv "$SUSPENDED_PLIST" "$LOGIN_PLIST" || return 1
+  fi
+  sync_recovery_path "$LOGIN_PLIST" && sync_recovery_path "$(dirname "$LOGIN_PLIST")" &&
+    sync_recovery_path "$INSTALL_ROOT" &&
+    launchctl bootstrap "$LOGIN_DOMAIN" "$LOGIN_PLIST" >/dev/null 2>&1 && login_agent_loaded
 }
 
 repair_update_login_agent() {
@@ -450,17 +453,25 @@ recover_main() {
   RECOVERY_OPTION=${1:-}
   INSTALL_ROOT=$DATACORE_INSTALL_ROOT
   BIN_DIR="$INSTALL_ROOT/bin"
+  COLIMA_LIB="$BIN_DIR/lib/colima.sh"
   UPDATE_STATE="$INSTALL_ROOT/.pre-update-backup"
   B='' D='' R=''
   die() { printf '%s\n' "$@" >&2; exit 1; }
   PLATFORM_OS=linux
   if [ "$(uname -s)" = Darwin ]; then PLATFORM_OS=macos; fi
   if ! update_pending; then
+    if [ "$PLATFORM_OS" = macos ]; then
+      login_agent_paths
+      if [ -f "$SUSPENDED_PLIST" ] || { [ -f "$LOGIN_PLIST" ] && ! login_agent_loaded; }; then
+        COMPOSE_PROJECT=${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}
+        activate_update_runtime
+      fi
+    fi
     repair_update_login_agent
     printf 'No update recovery is pending.\n'
     return
   fi
-  require_update_state
+  require_update_state_v2
   case "$UPDATE_PHASE" in runtime-pending|preparing) resume_update ;; esac
   . "$BIN_DIR/lib/update-startup.sh"
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
