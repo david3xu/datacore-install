@@ -1636,7 +1636,7 @@ install_command() {
   chmod +x "$CLI_STAGE/datacore"
   if [ "${PLATFORM_OS:-}" = macos ]; then
     ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_probe_targets >/dev/null 2>&1 &&
-      { [ "${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}" = 0 ] || command -v desktop_api_unreachable >/dev/null 2>&1; } ) ||
+      command -v desktop_api_connect_failed >/dev/null 2>&1 ) ||
       die "[update_recovery_unavailable] This release must ship the current Colima helper."
   fi
   if [ -e "${UPDATE_STATE:-}" ] || [ -L "${UPDATE_STATE:-}" ] ||
@@ -1827,7 +1827,7 @@ main() {
     if [ "${PLATFORM_OS:-}" = macos ] && ! (
       [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
         command -v docker_desktop_probe_targets >/dev/null 2>&1 &&
-        { [ "$INSTALLER_CONFIRMED_NO_DESKTOP_STACK" = 0 ] || command -v desktop_api_unreachable >/dev/null 2>&1; } &&
+        command -v desktop_api_connect_failed >/dev/null 2>&1 &&
         [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
         command -v require_update_launch_runtime >/dev/null 2>&1
     ); then

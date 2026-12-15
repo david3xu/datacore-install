@@ -1029,7 +1029,7 @@ class InstallFlowTests(unittest.TestCase):
         self.assert_desktop_clearance(root)
 
     def test_update_confirmation_records_desktop_clearance_when_api_is_unreachable(self):
-        for trace, status in (("app", 7), ("stale socket", 7), ("API timeout", 28)):
+        for trace in ("app", "stale socket"):
             with self.subTest(trace=trace), tempfile.TemporaryDirectory(dir=self.tmp.name) as directory:
                 self.home = Path(directory)
                 fixture = self.prepare_upgrade()
@@ -1040,7 +1040,7 @@ class InstallFlowTests(unittest.TestCase):
                     (self.home / "Applications/Docker.app").mkdir(parents=True)
                 else:
                     self.make_desktop_socket()
-                offline = f"export TEST_PLATFORM=macos TEST_DESKTOP_DOWN={status} REQUIRE_DESKTOP_CLEARANCE_MARKER=1"
+                offline = "export TEST_PLATFORM=macos TEST_DESKTOP_DOWN=7 REQUIRE_DESKTOP_CLEARANCE_MARKER=1"
                 refused = self.run_transactional_startup(fixture, MISSING_CLI, offline, via_cli=True)
                 self.assertIn("[docker_desktop_unverified]", refused.stderr)
                 self.assertFalse((self.home / "calls").exists())
@@ -1057,14 +1057,16 @@ class InstallFlowTests(unittest.TestCase):
     def test_confirmation_cannot_bypass_a_reachable_desktop_with_a_failed_container_list(self):
         fixture = self.prepare_upgrade()
         self.make_desktop_socket()
-        failed = self.run_transactional_startup(
-            fixture, MISSING_CLI, "export TEST_PLATFORM=macos TEST_DESKTOP_LIST_FAILS=1",
-            args=("--confirm-no-docker-desktop-stack",),
-        )
-        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("[docker_desktop_unverified]", failed.stderr)
-        self.assertFalse((self.home / "calls").exists())
-        self.assertFalse(os.path.lexists(fixture[0] / ".docker-desktop-cleared"))
+        for reply in ("TEST_DESKTOP_DOWN=28", "TEST_DESKTOP_LIST_FAILS=1"):
+            with self.subTest(reply=reply):
+                failed = self.run_transactional_startup(
+                    fixture, MISSING_CLI, f"export TEST_PLATFORM=macos {reply}",
+                    args=("--confirm-no-docker-desktop-stack",),
+                )
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertIn("[docker_desktop_unverified]", failed.stderr)
+                self.assertFalse((self.home / "calls").exists())
+                self.assertFalse(os.path.lexists(fixture[0] / ".docker-desktop-cleared"))
 
     def test_confirmation_updates_an_older_helper_before_resuming_an_update(self):
         fixture = self.prepare_upgrade()
@@ -1075,7 +1077,8 @@ class InstallFlowTests(unittest.TestCase):
         (root / ".install-lock").rmdir()
         (self.home / "cli-staging").unlink()
         (root / "bin/lib/colima.sh").write_text(
-            FIXTURE_COLIMA.replace("desktop_api_unreachable()", "legacy_desktop_api_unreachable()")
+            FIXTURE_COLIMA.replace("desktop_api_connect_failed()", "desktop_api_unreachable()")
+            .replace('desktop_api_connect_failed "$?"', 'desktop_api_unreachable "$?"')
             .replace("${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}", "0")
         )
         (self.home / "Applications/Docker.app").mkdir(parents=True)

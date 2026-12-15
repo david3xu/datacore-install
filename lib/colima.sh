@@ -153,39 +153,16 @@ colima_unavailable() {
     'Run: env -u COLIMA_HOME colima start --profile default --activate=false'
 }
 
-desktop_realpath() (
-  if command -v realpath >/dev/null 2>&1; then
-    realpath "$1"
-    exit
-  fi
-  # Resolve each parent physically, then follow the final component one hop at a time.
-  _path=$1
-  _hops=0
-  while :; do
-    _parent=$(CDPATH= cd -P "${_path%/*}/" && pwd -P) || exit 1
-    _path="${_parent%/}/${_path##*/}"
-    if [ ! -L "$_path" ]; then
-      [ -e "$_path" ] && printf '%s\n' "$_path"
-      exit
-    fi
-    [ "$_hops" -lt 40 ] || exit 1
-    _link=$(readlink "$_path") || exit 1
-    case "$_link" in /*) _path=$_link ;; *) _path="${_parent%/}/$_link" ;; esac
-    _hops=$((_hops + 1))
-  done
-)
-
 docker_desktop_probe_targets() (
   _home=$(CDPATH= cd -P "$HOME" && pwd -P) || _home=$HOME
   _user_socket="$_home/.docker/run/docker.sock"
   _container_socket="$_home/Library/Containers/com.docker.docker/Data/docker.sock"
-  # Rescan unresolved paths with fs to distinguish absence from permission or I/O failures.
   bun -e '
     const fs = require("node:fs");
     const { createHash } = require("node:crypto");
-    const { isAbsolute, join, resolve } = require("node:path");
-    const [home, physicalHome, app, config, marker, userSocket, containerSocket, systemSocket, ...targets] =
-      process.argv.slice(-11);
+    const { basename, dirname, isAbsolute, join, resolve } = require("node:path");
+    const [home, physicalHome, app, config, marker, userSocket, containerSocket, systemSocket] =
+      process.argv.slice(-8);
     const container = join(physicalHome, "Library/Containers/com.docker.docker");
     const names = ["desktop-linux", "desktop"];
     const hashes = names.map((name) => createHash("sha256").update(name).digest("hex"));
@@ -196,11 +173,25 @@ docker_desktop_probe_targets() (
     let trace = false;
     let unverified = false;
 
-    function addSocket(path, resolved = "") {
+    function resolveSocket(path) {
+      for (let hops = 0; hops <= 40; hops++) {
+        if (path.endsWith("/")) return;
+        // Resolve the parent as a directory. Inspect the leaf without opening it.
+        const parent = fs.realpathSync.native(dirname(path) + "/.");
+        const target = join(parent, basename(path));
+        const entry = entryAt(target);
+        if (!entry?.isSymbolicLink()) return entry?.isSocket() ? target : undefined;
+        const link = fs.readlinkSync(target);
+        // Leave relative components intact until the filesystem resolves the next parent.
+        path = isAbsolute(link) ? link : parent + "/" + link;
+      }
+      throw new Error("Too many socket symlinks");
+    }
+
+    function addSocket(path) {
       try {
-        const target = resolved || fs.realpathSync(path);
-        if ((target === userSocket || target.startsWith(container + "/")) &&
-            entryAt(target)?.isSocket()) {
+        const target = resolveSocket(path);
+        if (target && (target === userSocket || target.startsWith(container + "/"))) {
           if (target.includes("\n")) unverified = true;
           else sockets.add(target);
         }
@@ -236,7 +227,7 @@ docker_desktop_probe_targets() (
       }
     }
 
-    [userSocket, containerSocket, systemSocket].forEach((path, index) => addSocket(path, targets[index]));
+    [userSocket, containerSocket, systemSocket].forEach(addSocket);
     if (!sockets.size) {
       try {
         trace = [app, join(home, "Applications/Docker.app"), container].some(entryAt);
@@ -250,19 +241,11 @@ docker_desktop_probe_targets() (
     for (const socket of sockets) console.log("socket:" + socket);
     if (unverified) console.log("unverified");
     if (!sockets.size && trace) console.log("trace");
-  ' -- "$HOME" "$_home" "$1" "${DOCKER_CONFIG:-}" "$3" "$_user_socket" "$_container_socket" "$2" \
-    "$(desktop_realpath "$_user_socket")" "$(desktop_realpath "$_container_socket")" \
-    "$(desktop_realpath "$2")"
+  ' -- "$HOME" "$_home" "$1" "${DOCKER_CONFIG:-}" "$3" "$_user_socket" "$_container_socket" "$2"
 ) 2>/dev/null
 
-desktop_api_unreachable() {
-  # A connection failure or a timeout before HTTP leaves the API unreachable.
-  case "$1" in
-    7) return 0 ;;
-    28) [ "$2" = "$(printf '\n000')" ] ;;
-    *) return 1 ;;
-  esac
-}
+# curl exit 7 means it could not connect to the socket. Timeouts can happen after connecting.
+desktop_api_connect_failed() { [ "$1" = 7 ]; }
 
 desktop_api_check() (
   _socket=$1
@@ -272,7 +255,7 @@ desktop_api_check() (
   _response=$(env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl \
     -q --fail --silent --max-time 5 --noproxy '*' --write-out '\n%{http_code}' \
     --unix-socket "$_socket" 'http://localhost/containers/json?all=1') || {
-    if desktop_api_unreachable "$?" "$_response"; then exit 11; fi
+    if desktop_api_connect_failed "$?"; then exit 11; fi
     exit 2
   }
   printf '%s' "$_response" | bun -e '

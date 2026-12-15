@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check the installer against the bundle README's Move from Docker Desktop to Colima rules."""
 
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import stat
 import subprocess
 import tempfile
@@ -40,9 +42,8 @@ class DesktopClearanceTests(unittest.TestCase):
         (home / "response").write_text("[]\n200")
         return home
 
-    def verify(self, home: Path, *, fallback: bool = False, confirm: bool = False,
-               config: str | Path | None = None, context_error: str = "",
-               resolved_link: tuple[Path, Path] | None = None) -> subprocess.CompletedProcess[str]:
+    def verify(self, home: Path, *, confirm: bool = False,
+               config: str | Path | None = None, context_error: str = "") -> subprocess.CompletedProcess[str]:
         env = {
             "HOME": str(home),
             "PATH": os.environ["PATH"],
@@ -53,11 +54,7 @@ class DesktopClearanceTests(unittest.TestCase):
         }
         if config is not None:
             env["DOCKER_CONFIG"] = str(config)
-        if resolved_link is not None:
-            link, target = resolved_link
-            env.update(TEST_LINK=str(link), TEST_TARGET=str(target.resolve()))
-        force_fallback = 'command() { [ "$*" = "-v realpath" ] && return 1; exit 99; }\n' if fallback else ""
-        return subprocess.run(["sh", "-eu", "-c", force_fallback + r"""
+        return subprocess.run(["sh", "-eu", "-c", r"""
             die() { printf '%s\n' "$@" >&2; exit 1; }
             id() { printf 'fixture:*:1:1::0:0:Fixture:%s:/bin/sh\n' "$HOME"; }
             bun() { node --require "$TEST_FS" "$@"; }
@@ -66,11 +63,10 @@ class DesktopClearanceTests(unittest.TestCase):
               shift 9
               test "$1" = --unix-socket
               printf '%s\n' "$2" "$3" >> "$HOME/probes"
-              if [ -f "$2.status" ]; then return "$(cat "$2.status")"; fi
               if [ -f "$2.response" ]; then cat "$2.response"; else cat "$HOME/response"; fi
+              if [ -f "$2.status" ]; then return "$(cat "$2.status")"; fi
             }
             . "$TEST_HELPER"
-            if [ -n "${TEST_LINK:-}" ]; then test "$(desktop_realpath "$TEST_LINK")" = "$TEST_TARGET"; fi
             require_no_desktop_stack requested "$HOME/install"
         """], cwd=home, env=env, capture_output=True, text=True)
 
@@ -109,15 +105,20 @@ class DesktopClearanceTests(unittest.TestCase):
             ("empty", "empty", False, True),
             ("empty", "offline", False, False),
             ("empty", "offline", True, True),
+            ("empty", "timeout", False, False),
+            ("empty", "timeout", True, False),
+            ("empty", "empty reply", True, False),
         )
+        failed_replies = {"offline": 7, "timeout": 28, "empty reply": 52}
         for index, (first, second, confirm, cleared) in enumerate(cases):
             with self.subTest(first=first, second=second, confirm=confirm):
                 home = self.case_home(f"multiple {index}")
                 targets = (home / USER_SOCKET, home / CONTAINER_SOCKET)
                 for target, reply in zip(targets, (first, second)):
                     self.make_socket(target)
-                    if reply == "offline":
-                        target.with_suffix(".sock.status").write_text("7\n")
+                    if reply in failed_replies:
+                        target.with_suffix(".sock.status").write_text(f"{failed_replies[reply]}\n")
+                        target.with_suffix(".sock.response").write_text("\n000")
                     elif reply == "active":
                         target.with_suffix(".sock.response").write_text(
                             '[{"Id":"stopped","Image":"datacore-local-runtime"}]\n200')
@@ -161,26 +162,56 @@ class DesktopClearanceTests(unittest.TestCase):
             ("regular file at the user socket path", {}, None, False),
             ("DOCKER_CONFIG is dev null", {}, None, False),
         )
-        for fallback in (False, True):
-            for name, links, target, desktop in cases:
-                with self.subTest(rule=name, fallback=fallback):
-                    home = self.case_home(f"{name} {fallback}")
-                    for path, link in links.items():
-                        self.link(home / path, link)
-                    if target:
-                        self.make_socket(home / target)
-                    if name == "regular file at the user socket path":
-                        (home / USER_SOCKET).parent.mkdir(parents=True)
-                        (home / USER_SOCKET).touch()
-                    resolved_link = (home / next(iter(links)), home / target) if links and target else None
-                    result = self.verify(home, fallback=fallback, resolved_link=resolved_link,
-                                         config="/dev/null" if name == "DOCKER_CONFIG is dev null" else None)
+        for name, links, target, desktop in cases:
+            with self.subTest(rule=name):
+                home = self.case_home(name)
+                for path, link in links.items():
+                    self.link(home / path, link)
+                if target:
+                    self.make_socket(home / target)
+                if name == "regular file at the user socket path":
+                    (home / USER_SOCKET).parent.mkdir(parents=True)
+                    (home / USER_SOCKET).touch()
+                result = self.verify(home, config="/dev/null" if name == "DOCKER_CONFIG is dev null" else None)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if desktop:
+                    self.assert_clearance(home, home / target)
+                else:
+                    self.assertFalse(os.path.lexists(home / MARKER))
+                    self.assertFalse((home / "probes").exists())
+
+    def test_live_socket_behind_symlink_chain(self) -> None:
+        for source in ("system socket", "context socket"):
+            with self.subTest(source=source):
+                home = self.case_home(source)
+                target = home / CONTAINER / "Data/alternate.sock"
+                (target.parent / "nested").mkdir(parents=True)
+                self.link(home / "route", CONTAINER + "/Data/nested")
+                self.link(home / "var/bridge", str(home / "route/../alternate.sock"))
+                if source == "system socket":
+                    self.link(home / SYSTEM_SOCKET, "../bridge")
+                else:
+                    self.link(home / "endpoint.sock", "var/bridge")
+                    self.context(home / ".docker", "desktop", json.dumps({"Name": "desktop", "Endpoints": {
+                        "docker": {"Host": f"unix://{home / 'endpoint.sock'}"},
+                    }}))
+
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                    # Bind by basename to stay within the UNIX socket address length limit.
+                    cwd = Path.cwd()
+                    os.chdir(target.parent)
+                    try:
+                        listener.bind(target.name)
+                    except OSError as error:
+                        if error.errno == errno.EPERM:
+                            self.skipTest("The test runner forbids binding AF_UNIX sockets")
+                        raise
+                    finally:
+                        os.chdir(cwd)
+                    listener.listen()
+                    result = self.verify(home)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    if desktop:
-                        self.assert_clearance(home, home / target)
-                    else:
-                        self.assertFalse(os.path.lexists(home / MARKER))
-                        self.assertFalse((home / "probes").exists())
+                    self.assert_clearance(home, target)
 
     def test_readme_trace_entries_and_context_rules(self) -> None:
         # A dangling app or container entry counts. A hashed Desktop context needs a meta.json entry.

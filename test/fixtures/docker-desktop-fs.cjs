@@ -1,7 +1,16 @@
 // Model Unix socket entries when the test runner forbids binding AF_UNIX.
-// Keep realpath, metadata discovery, and all unmarked file types on the real filesystem.
 const fs = require("node:fs");
-const { lstatSync, readdirSync } = fs;
+const { lstatSync, readdirSync, realpathSync } = fs;
+
+// Model platforms where realpath fails on live sockets, even through aliases.
+const rejectSocketRealpath = (realpath) => (path, options) => {
+  if (fs.statSync(path, { throwIfNoEntry: false })?.isSocket()) {
+    throw Object.assign(new Error(), { code: "EACCES" });
+  }
+  return realpath(path, options);
+};
+fs.realpathSync = rejectSocketRealpath(realpathSync);
+fs.realpathSync.native = rejectSocketRealpath(realpathSync.native);
 
 fs.lstatSync = (path, options) => {
   const entry = lstatSync(path, options);
