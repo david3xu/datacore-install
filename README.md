@@ -86,8 +86,8 @@ candidate takes over. Same-version reinstalls use the same backup path. A fresh 
 no data skips the backup. The installer keeps the three most recent pre-update archives under
 `<install-root>/backups/`, including the archive in use.
 
-On macOS an update uses the default Colima profile and checks Docker Desktop for a running
-Datacore stack. With Colima reachable, an empty list of running project containers counts as
+On macOS an update uses the default Colima profile and checks Docker Desktop for running and
+stopped Datacore containers. On Colima, an empty list of running project containers counts as
 stopped, including after `docker compose down`. If the installer cannot verify the runtime,
 shutdown, or the backup, it holds starts and reports what to fix before running `datacore update`
 again. After a verified backup, a failure before the candidate launches
@@ -133,6 +133,9 @@ env -u COLIMA_HOME colima start --profile default --activate=false
 The installer and `datacore start` start Colima if needed. They use the `colima` Docker context
 regardless of the active Docker context or `DOCKER_HOST`. On **Linux**, use native Docker Engine.
 
+If `[bundle_docker_target_override]` appears, remove the named assignment from the bundle
+`.env` file shown in the error and retry. A saved `DOCKER_CONTEXT` must be exactly `colima`.
+
 ### Move an existing macOS install from Docker Desktop to Colima
 
 1. While Docker Desktop is running, stop the Datacore stack there and remove its containers.
@@ -143,8 +146,18 @@ regardless of the active Docker context or `DOCKER_HOST`. On **Linux**, use nati
 2. Install and start Colima using the commands above, then run the updated installer against
    the same install root. The installer keeps the existing Datacore data directory.
 
-`[docker_desktop_stack_running]` means you must complete step 1 before retrying. Docker Desktop can
-stay installed once it has no running Datacore stack.
+`[docker_desktop_stack_running]` means Docker Desktop still has Datacore containers, which can
+include stopped containers. Complete step 1 before retrying. If you see
+`[docker_desktop_unverified]`, open Docker Desktop once so the installer can check for Datacore
+containers, and remove any it finds. If you already removed the containers or uninstalled
+Docker Desktop, you can confirm that for a single run of the installer.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/main/install.sh |
+  sh -s -- --confirm-no-docker-desktop-stack
+```
+
+The same flag works with `datacore update`, `datacore recover`, and `datacore start`.
 
 You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
 scripts run on bun; if your machine has none, the installer puts a private copy in
@@ -181,7 +194,7 @@ run Docker's post-install step — the installer tells you the command.
 8. Starts Datacore and waits until it reports healthy
 9. Trims the worker registry to the CLIs you actually have, keeping the rest in a catalogue
 10. Registers Datacore with every AI client it finds, and **verifies the connection works**
-11. On macOS, sets Datacore to **start automatically at login**
+11. On macOS, sets Datacore to **start automatically at login** when the bundle declares Colima support
 12. Prints the next steps in the order they matter, starting with whatever still blocks dispatch
 
 Nothing is hand-edited. You will not be asked to open a file in an editor.
@@ -399,9 +412,9 @@ client and revokes its credential.
 
 ### Starting at login
 
-On macOS the installer registers a login agent, so Datacore is already running the next time you
-open your AI client. This matters more than it sounds: an AI client started while Datacore is down
-cannot reach it for that whole session, and the only cure is restarting the client.
+On macOS the installer registers a login agent when the installed bundle declares support for
+starting on Colima. Older bundles leave automatic login start off. Run `datacore start` manually
+before opening your AI client.
 
 ```bash
 DATACORE_SKIP_LOGIN_AGENT=1 ...   # install without it

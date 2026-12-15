@@ -96,7 +96,10 @@ run_lib_script() {
 
 run_installer() {
   command -v curl >/dev/null 2>&1 || die "curl is needed to fetch the installer."
-  [ $# -eq 0 ] || die "datacore update takes no arguments."
+  case "$#:${1:-}" in
+    0:|1:--confirm-no-docker-desktop-stack) ;;
+    *) die "Usage: datacore update [--confirm-no-docker-desktop-stack]" ;;
+  esac
   DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
   printf 'Fetching the installer from %s\n\n' "$INSTALLER_URL"
   _tmp=$(mktemp) || die "Could not create a temporary file."
@@ -105,7 +108,7 @@ run_installer() {
     DATACORE_VERSION="${DATACORE_VERSION:-latest}"
     export DATACORE_VERSION
   fi
-  if sh "$_tmp"; then _status=0; else _status=$?; fi
+  if sh "$_tmp" "$@"; then _status=0; else _status=$?; fi
   rm -f "$_tmp"
   exit "$_status"
 }
@@ -128,14 +131,22 @@ with_colima() {
     [ -f "$_colima_lib" ] ||
       die "The Colima helper is missing. Re-run the installer to restore it."
     . "$_colima_lib"
+    prepare_colima_bundle "$C"
     if [ "$_colima_mode" = start ]; then
       ensure_colima_runtime "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}"
     else
-      select_colima_context
       colima_context_matches || colima_unavailable
     fi
   fi
   "$@"
+}
+
+start_stack() {
+  if [ "${1:-}" = --confirm-no-docker-desktop-stack ]; then
+    CONFIRM_NO_DOCKER_DESKTOP_STACK=1
+    shift
+  fi
+  with_colima start run_bundle_script start start-datacore-local.sh "$@"
 }
 
 # ---------------------------------------------------------------- usage
@@ -146,7 +157,7 @@ Usage: datacore <verb> [args...]
 
 Running the stack:
   status      show running state and enabled features
-  start       start the Datacore stack
+  start       start the Datacore stack [--confirm-no-docker-desktop-stack]
   stop        stop the Datacore stack
   logs        tail component logs (pass -f to follow)
 
@@ -160,8 +171,8 @@ Data:
   restore     restore from a backup
 
 Lifecycle:
-  update      upgrade in place or retry a failed update
-  recover     recover an interrupted update [--restore-backup to go back]
+  update      upgrade in place or retry a failed update [--confirm-no-docker-desktop-stack]
+  recover     recover an interrupted update [--restore-backup] [--confirm-no-docker-desktop-stack]
   uninstall   remove containers, AI client entries, the login agent and the install
               (--purge-data also deletes your data, --purge-images the loaded images)
 
@@ -185,6 +196,7 @@ EOF
 
 verb="${1:-}"
 [ $# -gt 0 ] && shift
+CONFIRM_NO_DOCKER_DESKTOP_STACK=0
 
 case "$verb" in
   ''|-h|--help) usage ;;
@@ -192,7 +204,7 @@ case "$verb" in
   status)    with_colima pin run_bundle_script status status-datacore-local.sh "$@" ;;
   doctor)    with_colima pin run_bundle_script doctor doctor.sh "$@" ;;
   logs)      with_colima pin run_bundle_script logs tail-datacore-local.sh "$@" ;;
-  start)     with_install_lock start with_colima start run_bundle_script start start-datacore-local.sh "$@" ;;
+  start)     with_install_lock start start_stack "$@" ;;
   stop)      with_install_lock stop with_colima pin run_bundle_script stop stop-datacore-local.sh "$@" ;;
   backup)
     case "${1:-}" in
@@ -224,7 +236,7 @@ EOF
   update)    run_installer "$@" ;;
   recover)
     case "${1:-}" in
-      -h|--help) printf 'Usage: datacore recover [--restore-backup]\n'; exit 0 ;;
+      -h|--help) printf 'Usage: datacore recover [--restore-backup] [--confirm-no-docker-desktop-stack]\n'; exit 0 ;;
     esac
     with_install_lock recover run_lib_script update-recovery.sh "$@"
     ;;

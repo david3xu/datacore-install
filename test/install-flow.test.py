@@ -184,7 +184,15 @@ class InstallFlowTests(unittest.TestCase):
             (bundle / ".env").write_text(f'DATACORE_HOME="{data}"\nDATACORE_HTTP_PORT={port}\n')
 
         def executable(path, body):
-            path.write_text("#!/bin/sh\nset -eu\n" + dedent(body).lstrip())
+            pin_check = ""
+            if path.parent in (previous, target):
+                pin_check = (
+                    'if [ "${TEST_PLATFORM:-linux}" = macos ]; then\n'
+                    '  test "$DOCKER_CONTEXT" = colima\n'
+                    '  test "${DOCKER_HOST+x}" != x\n'
+                    'fi\n'
+                )
+            path.write_text("#!/bin/sh\nset -eu\n" + pin_check + dedent(body).lstrip())
             path.chmod(0o755)
 
         executable(self.home / "curl", 'case "$*" in */health) exit 0;; *) exit 97;; esac\n')
@@ -236,15 +244,24 @@ class InstallFlowTests(unittest.TestCase):
         """)
         executable(self.home / "docker", """
             context=${DOCKER_CONTEXT:-${TEST_DOCKER_CONTEXT:-default}}
-            if [ "$1" = --host ]; then
-              test "$2" = "unix://$HOME/.docker/run/docker.sock"
+            if [ "$*" = 'context inspect desktop-linux' ]; then
+              test "${TEST_DESKTOP_CONTEXT:-0}" = 1
+              exit $?
+            fi
+            if [ "$1" = --host ] || [ "$1" = --context ]; then
+              case "$1:$2" in
+                "--host:unix://$HOME/.docker/run/docker.sock"|--context:desktop-linux) ;;
+                *) exit 92 ;;
+              esac
               test "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}" = ''
-              shift 2
-              echo "$*" >> "$HOME/desktop-probes"
+              printf '%s\\n' "$*" >> "$HOME/desktop-probes"
               test "${TEST_DESKTOP_DOWN:-0}" = 0 || exit 1
+              shift 2
               case "$*" in
-                'ps -q --filter label=com.docker.compose.project=datacore-local')
-                  if [ "${TEST_DESKTOP_RUNNING:-0}" = 1 ]; then echo desktop-container; fi ;;
+                'ps -a -q --filter label=com.docker.compose.project=datacore-local')
+                  test "${TEST_DESKTOP_LIST_FAILS:-0}" = 0 || exit 1
+                  if [ "${TEST_DESKTOP_STACK:-absent}" != absent ]; then echo desktop-container; fi ;;
+                info) ;;
                 *) exit 92 ;;
               esac
               exit 0
@@ -454,7 +471,8 @@ class InstallFlowTests(unittest.TestCase):
             executable(launcher, 'exit 0\n')
         return root, previous, target, data, executable
 
-    def run_transactional_startup(self, fixture, report, setup="", *, tmpdir=None, via_cli=False):
+    def run_transactional_startup(self, fixture, report, setup="", *, tmpdir=None, via_cli=False,
+                                  args=(), real_login_agent=False):
         _, previous, target, _, executable = fixture
         executable(target / "doctor.sh", 'echo "candidate doctor" >> "$HOME/calls"\n'
                    f'printf "%s" {shlex.quote(report)}\nexit 1\n')
@@ -475,13 +493,14 @@ class InstallFlowTests(unittest.TestCase):
             }
             lean_workers() { :; }
             register_clients() { :; }
-            install_login_agent() { :; }
             summarise_projects() { :; }
             print_summary() { :; }
         """
-        installer += f"export TEST_PREVIOUS={shlex.quote(str(previous.resolve()))}\n" + setup + '\nmain "$@"\n'
+        if not real_login_agent:
+            installer += "install_login_agent() { :; }\n"
+        installer += f"export TEST_PREVIOUS={shlex.quote(str(previous.resolve()))}\n" + setup + "\n"
         if via_cli:
-            (self.home / "installer-fixture").write_text(installer)
+            (self.home / "installer-fixture").write_text(installer + 'main "$@"\n')
             executable(self.home / "curl", """
                 case "$*" in
                   */health) exit 0 ;;
@@ -489,8 +508,8 @@ class InstallFlowTests(unittest.TestCase):
                   *) exit 97 ;;
                 esac
             """)
-            return self.run_recovery_cli("update", setup="export DATACORE_INSTALLER_URL=fixture://installer")
-        return shell(installer, self.home, tmpdir=tmpdir)
+            return self.run_recovery_cli("update", *args, setup="export DATACORE_INSTALLER_URL=fixture://installer")
+        return shell(installer + f"main {shlex.join(args)}\n", self.home, tmpdir=tmpdir)
 
     def run_recovery_cli(self, *args, setup=""):
         return shell('''
@@ -890,23 +909,30 @@ class InstallFlowTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.touch()
 
-    def test_upgrade_refuses_a_running_desktop_stack_before_starting_colima(self):
+    def test_upgrade_refuses_running_and_stopped_desktop_stacks_before_starting_colima(self):
         fixture = self.prepare_upgrade()
         root, previous, _, data, _ = fixture
         self.make_desktop_socket()
-        desktop = "export TEST_PLATFORM=macos TEST_COLIMA_DOWN=1 TEST_DESKTOP_RUNNING=1"
-        failed = self.run_transactional_startup(fixture, MISSING_CLI, desktop)
-        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("[docker_desktop_stack_running]", failed.stderr)
-        self.assertIn("Stop and remove that stack in Docker Desktop", failed.stderr)
-        self.assertFalse((self.home / "calls").exists())
-        self.assertFalse((self.home / "docker-routing").exists())
+        for stack in ("running", "stopped"):
+            with self.subTest(stack=stack):
+                desktop = f"export TEST_PLATFORM=macos TEST_COLIMA_DOWN=1 TEST_DESKTOP_STACK={stack}"
+                failed = self.run_transactional_startup(
+                    fixture, MISSING_CLI, desktop, args=("--confirm-no-docker-desktop-stack",),
+                )
+                self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                self.assertIn("[docker_desktop_stack_running]", failed.stderr)
+                self.assertIn("Stop and remove that stack in Docker Desktop", failed.stderr)
+                self.assertFalse((self.home / "calls").exists())
+                self.assertFalse((self.home / "docker-routing").exists())
         probes = (self.home / "desktop-probes").read_text().splitlines()
-        self.assertEqual(probes, ["ps -q --filter label=com.docker.compose.project=datacore-local"])
+        self.assertEqual(probes, [
+            f"--host unix://{self.home}/.docker/run/docker.sock "
+            "ps -a -q --filter label=com.docker.compose.project=datacore-local",
+        ] * 2)
         self.assertEqual((root / "current").resolve(), previous.resolve())
         self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
 
-        # A stopped Desktop stack does not prevent retry. Desktop is only queried.
+        # Retry after removal. Desktop is only queried.
         retried = self.run_transactional_startup(
             fixture, MISSING_CLI, "export TEST_PLATFORM=macos TEST_COLIMA_DOWN=1", via_cli=True,
         )
@@ -914,6 +940,46 @@ class InstallFlowTests(unittest.TestCase):
         self.assertIn("start colima", (self.home / "calls").read_text())
         self.assertEqual(set((self.home / "desktop-probes").read_text().splitlines()), set(probes))
         self.assertFalse((root / ".pre-update-backup").exists())
+
+    def test_unreachable_desktop_app_or_context_requires_explicit_confirmation(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, _, _ = fixture
+        app = self.home / "Applications/Docker.app"
+        app.mkdir(parents=True)
+        offline = "export TEST_PLATFORM=macos TEST_DESKTOP_DOWN=1"
+        for context in (0, 1):
+            with self.subTest(context=context):
+                outcome = self.run_transactional_startup(
+                    fixture, MISSING_CLI, f"{offline} TEST_DESKTOP_CONTEXT={context}",
+                )
+                self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
+                self.assertIn("[docker_desktop_unverified]", outcome.stderr)
+                self.assertIn("Open Docker Desktop once", outcome.stderr)
+                self.assertIn("--confirm-no-docker-desktop-stack", outcome.stderr)
+                self.assertFalse((root / ".pre-update-backup").exists())
+                self.assertFalse((self.home / "calls").exists())
+                if context == 0:
+                    app.rmdir()
+        probes = (self.home / "desktop-probes").read_text()
+        self.assertIn(f"--host unix://{self.home}/.docker/run/docker.sock ps -a", probes)
+        self.assertIn("--context desktop-linux ps -a", probes)
+
+        confirmed = self.run_transactional_startup(
+            fixture, MISSING_CLI, offline + " TEST_DESKTOP_CONTEXT=1",
+            via_cli=True, args=("--confirm-no-docker-desktop-stack",),
+        )
+        self.assertEqual(confirmed.returncode, 0, confirmed.stdout + confirmed.stderr)
+        self.assertIn("candidate start and migrate", (self.home / "calls").read_text())
+
+    def test_confirmation_cannot_bypass_a_reachable_desktop_with_a_failed_container_list(self):
+        fixture = self.prepare_upgrade()
+        failed = self.run_transactional_startup(
+            fixture, MISSING_CLI, "export TEST_PLATFORM=macos TEST_DESKTOP_CONTEXT=1 TEST_DESKTOP_LIST_FAILS=1",
+            args=("--confirm-no-docker-desktop-stack",),
+        )
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("[docker_desktop_stack_check_failed]", failed.stderr)
+        self.assertFalse((self.home / "calls").exists())
 
     def test_macos_upgrade_after_compose_down_uses_only_colima(self):
         fixture = self.prepare_upgrade()
@@ -932,7 +998,81 @@ class InstallFlowTests(unittest.TestCase):
         self.assertTrue(routes)
         self.assertTrue(all(line.startswith("colima ") for line in routes), routes)
         self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
+
+    def test_macos_update_rejects_bundle_target_overrides_before_any_bundle_child(self):
+        fixture = self.prepare_upgrade()
+        root, previous, target, _, _ = fixture
+        macos = "export TEST_PLATFORM=macos DOCKER_CONTEXT=default DOCKER_HOST=unix:///elsewhere.sock"
+        for bundle in (previous, target):
+            config = bundle / ".env"
+            original = config.read_bytes()
+            for key, assignment in (
+                ("DOCKER_CONTEXT", b' \texport DOCKER_CONTEXT = "fixture-private-context"\r\nDOCKER_CONTEXT=colima\n'),
+                ("DOCKER_HOST", b"DOCKER_HOST=fixture-private-host\n"),
+                ("DOCKER_HOST", b"\xc2\xa0DOCKER_HOST=fixture-private-host\n"),
+                ("DOCKER_CONFIG", b"DOCKER_CONFIG=fixture-private-config\n"),
+                ("COMPOSE_FILE", b"COMPOSE_FILE=fixture-private-file\n"),
+                ("COMPOSE_ENV_FILES", b"COMPOSE_ENV_FILES=fixture-private-env-files\n"),
+            ):
+                with self.subTest(bundle=bundle.name, key=key):
+                    config.write_bytes(original + assignment)
+                    failed = self.run_transactional_startup(fixture, MISSING_CLI, macos)
+                    self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+                    self.assertIn(f"[bundle_docker_target_override] {key} in ", failed.stderr)
+                    # Staged paths are physical and can gain a suffix on retry.
+                    self.assertIn(str(root.resolve() / "versions" / bundle.name), failed.stderr)
+                    self.assertIn("/.env", failed.stderr)
+                    self.assertIn(f"Remove the {key} assignment", failed.stderr)
+                    self.assertNotIn("fixture-private-", failed.stdout + failed.stderr)
+                    self.assertFalse((self.home / "calls").exists())
+                    self.assertFalse((root / ".pre-update-backup").exists())
+                    self.assertEqual(config.read_bytes(), original + assignment)
+            config.write_bytes(original + b'# DOCKER_HOST=comment\nexport DOCKER_CONTEXT="colima"\r\n')
+
+        result = self.run_transactional_startup(fixture, MISSING_CLI, macos)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("stop previous", (self.home / "calls").read_text())
+        self.assertIn("candidate doctor", (self.home / "calls").read_text())
+
+    def test_macos_recovery_rechecks_the_saved_target_before_running_bundle_children(self):
+        fixture = self.prepare_upgrade()
+        root, previous, _, _, _ = fixture
+        macos = "export TEST_PLATFORM=macos DOCKER_CONTEXT=default DOCKER_HOST=unix:///elsewhere.sock"
+        self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, macos), fixture)
+        calls = (self.home / "calls").read_text()
+        config = previous / ".env"
+        original = config.read_bytes()
+        config.write_bytes(original + b"DOCKER_HOST=fixture-private-target\n")
+        rejected = self.run_recovery_cli("recover", "--restore-backup", setup=macos)
+        self.assertEqual(rejected.returncode, 1, rejected.stdout + rejected.stderr)
+        self.assertIn("[bundle_docker_target_override] DOCKER_HOST", rejected.stderr)
+        self.assertNotIn("fixture-private-target", rejected.stdout + rejected.stderr)
+        self.assertEqual((self.home / "calls").read_text(), calls)
+        self.assertTrue((root / ".pre-update-backup").exists())
+        config.write_bytes(original)
+        recovered = self.run_recovery_cli("recover", "--restore-backup", setup=macos)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertIn("start previous", (self.home / "calls").read_text())
         self.assertFalse((root / ".pre-update-backup").exists())
+
+    def test_macos_update_refreshes_older_recovery_helpers_before_processing_a_hold(self):
+        fixture = self.prepare_upgrade()
+        root, previous, _, _, _ = fixture
+        macos = "export TEST_PLATFORM=macos"
+        self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, macos), fixture)
+        calls = (self.home / "calls").read_text()
+        marker = root / ".pre-update-backup"
+        state = marker.read_bytes()
+        helper = root / "bin/lib/update-recovery.sh"
+        helper.write_text('require_update_state_v2() { touch "$HOME/legacy-recovery-invoked"; }\n')
+        with (previous / ".env").open("a") as config:
+            config.write("DOCKER_HOST=fixture-private-target\n")
+        failed = self.run_transactional_startup(fixture, MISSING_CLI, macos, via_cli=True)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        self.assertIn("[bundle_docker_target_override] DOCKER_HOST", failed.stderr)
+        self.assertFalse((self.home / "legacy-recovery-invoked").exists())
+        self.assertEqual((self.home / "calls").read_text(), calls)
+        self.assertEqual(marker.read_bytes(), state)
 
     def test_update_refuses_backup_while_postgres_still_has_a_writer(self):
         fixture = self.prepare_upgrade()
@@ -1087,7 +1227,8 @@ class InstallFlowTests(unittest.TestCase):
 
     def test_macos_login_agent_stays_disarmed_until_restore_and_is_repaired_on_recover(self):
         fixture = self.prepare_upgrade()
-        root, _, _, _, _ = fixture
+        root, previous, _, _, _ = fixture
+        (previous / "bundle-capabilities.txt").write_text("launcher-colima-pinned\n")
         plist = self.home / "Library/LaunchAgents/com.datacore.local-edition.plist"
         plist.parent.mkdir(parents=True)
         plist.write_text("fixture plist\n")
@@ -1144,7 +1285,7 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual(state.splitlines()[7:], ["update-runtime-v2", "macos"])
         actions = (self.home / "docker-actions").read_text()
         self.make_desktop_socket()
-        conflict = macos + " TEST_DESKTOP_RUNNING=1"
+        conflict = macos + " TEST_DESKTOP_STACK=running"
         for outcome in (
             self.run_recovery_cli("recover", setup=conflict),
             self.run_transactional_startup(fixture, MISSING_CLI, conflict, via_cli=True),
@@ -1156,7 +1297,8 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual((self.home / "stack-state").read_text(), "candidate running\n")
 
         retried = self.run_transactional_startup(
-            fixture, MISSING_CLI, macos + " TEST_DESKTOP_DOWN=1 FAIL_CANDIDATE_STOP=1", via_cli=True,
+            fixture, MISSING_CLI, macos + " TEST_DESKTOP_DOWN=1 FAIL_CANDIDATE_STOP=1",
+            via_cli=True, args=("--confirm-no-docker-desktop-stack",),
         )
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         self.assertIn("stop candidate container", (self.home / "calls").read_text())
@@ -1165,7 +1307,8 @@ class InstallFlowTests(unittest.TestCase):
 
     def test_recover_rearms_a_saved_login_plist_after_success(self):
         fixture = self.prepare_upgrade()
-        root, _, _, _, _ = fixture
+        root, _, target, _, _ = fixture
+        (target / "bundle-capabilities.txt").write_text("launcher-colima-pinned\n")
         plist = self.home / "Library/LaunchAgents/com.datacore.local-edition.plist"
         plist.parent.mkdir(parents=True)
         plist.write_text("fixture plist\n")
@@ -1186,6 +1329,49 @@ class InstallFlowTests(unittest.TestCase):
         self.assertFalse(saved.exists())
         self.assertEqual((self.home / "plist-changes").read_text().splitlines(),
                          ["login wrapper", "login start verb"] * 2)
+
+    def test_successful_update_registers_the_installed_colima_launcher(self):
+        fixture = self.prepare_upgrade()
+        root, _, target, _, executable = fixture
+        (target / "bundle-capabilities.txt").write_text("another-capability\nlauncher-colima-pinned\n")
+        executable(target / "install-macos-login-agent.sh", """
+            test ! -e "$DATACORE_INSTALL_ROOT/.pre-update-backup"
+            test "$PWD" = "$(cd -P "$DATACORE_INSTALL_ROOT/current" && pwd -P)"
+            touch "$HOME/login-called" "$HOME/login-loaded"
+        """)
+        result = self.run_transactional_startup(
+            fixture, MISSING_CLI, "export TEST_PLATFORM=macos", real_login_agent=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.home / "login-called").exists())
+        self.assertTrue((self.home / "login-loaded").exists())
+        self.assertIn("starts automatically at login", result.stdout)
+        self.assertFalse((root / ".pre-update-backup").exists())
+
+    def test_successful_update_without_installed_marker_leaves_the_login_agent_off(self):
+        fixture = self.prepare_upgrade()
+        root, previous, target, _, executable = fixture
+        (previous / "bundle-capabilities.txt").write_text("launcher-colima-pinned\n")
+        (target / "bundle-capabilities.txt").write_text("launcher-colima-pinned-preview\n")
+        executable(target / "install-macos-login-agent.sh", 'touch "$HOME/login-called"\n')
+        plist = self.home / "Library/LaunchAgents/com.datacore.local-edition.plist"
+        plist.parent.mkdir(parents=True)
+        plist.write_text("fixture plist\n")
+        loaded = self.home / "login-loaded"
+        loaded.touch()
+        macos = "export TEST_PLATFORM=macos"
+        result = self.run_transactional_startup(fixture, MISSING_CLI, macos, real_login_agent=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Automatic login start is off until a Colima-pinned bundle is installed.", result.stdout)
+        self.assertIn("Start manually with: datacore start", result.stdout)
+        self.assertFalse((self.home / "login-called").exists())
+        self.assertFalse(loaded.exists())
+        self.assertFalse(plist.exists())
+        self.assertFalse((root / ".pre-update-backup").exists())
+        recovered = self.run_recovery_cli("recover", setup=macos)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertFalse(loaded.exists())
+        self.assertFalse(plist.exists())
 
     def test_previous_readiness_failure_keeps_hold_and_retries_without_restoring_again(self):
         fixture = self.prepare_upgrade()
@@ -1585,6 +1771,10 @@ raise SystemExit(37)
     def test_mac_detection_reaches_login_helper_without_real_launchctl(self):
         bundle = self.home / "bundle"
         bundle.mkdir()
+        root = self.home / "install"
+        root.mkdir()
+        (root / "current").symlink_to(bundle, target_is_directory=True)
+        (bundle / "bundle-capabilities.txt").write_text("launcher-colima-pinned\n")
         helper = bundle / "install-macos-login-agent.sh"
         helper.write_text("#!/bin/sh\nprintf called > \"$HOME/login-called\"\n")
         helper.chmod(0o755)
@@ -1593,7 +1783,7 @@ raise SystemExit(37)
             "uname() { case \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac; }\n"
             "launchctl() { return 0; }; check_recovery_pending() { :; }\n" + function("detect_platform") + "\n" +
             function("install_login_agent") + "\n" +
-            f"BUNDLE_DIR={shlex.quote(str(bundle))}\nBIN_DIR=$HOME/bin\nINSTALL_ROOT=$HOME/install\n"
+            ". ./lib/colima.sh\nBIN_DIR=$HOME/bin\nINSTALL_ROOT=$HOME/install\n"
             "detect_platform\ninstall_login_agent", self.home,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

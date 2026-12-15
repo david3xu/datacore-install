@@ -51,6 +51,15 @@ class CliGuardTests(unittest.TestCase):
         fake_docker = self.home / "docker"
         fake_docker.write_text(r"""#!/bin/sh
 set -eu
+case "$*" in
+  'context inspect desktop-linux')
+    test "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}" = ''
+    test "${TEST_DESKTOP_OFFLINE:-0}" = 1
+    exit $? ;;
+  '--context desktop-linux '*)
+    test "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}" = ''
+    exit 1 ;;
+esac
 test "$DOCKER_CONTEXT" = colima
 test "${DOCKER_HOST+x}" != x
 case "$*" in
@@ -139,6 +148,30 @@ touch "$HOME/colima-running"
         self.assertIn("[colima_unavailable]", result.stderr)
         self.assertIn("Run: env -u COLIMA_HOME colima start --profile default --activate=false", result.stderr)
         self.assertTrue((self.home / "colima-invoked").exists())
+        self.assertFalse(self.start_marker.exists())
+
+    def test_manual_start_can_confirm_an_offline_desktop_for_one_invocation(self):
+        options = {"TEST_OS": "Darwin", "TEST_DESKTOP_OFFLINE": "1"}
+        result = self.run_cli("start", **options)
+        self.assertIn("[docker_desktop_unverified]", result.stderr)
+        self.assertFalse(self.start_marker.exists())
+        result = self.run_cli("start", "--confirm-no-docker-desktop-stack", **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.start_marker.exists())
+        self.start_marker.unlink()
+        result = self.run_cli("start", **options)
+        self.assertIn("[docker_desktop_unverified]", result.stderr)
+        self.assertFalse(self.start_marker.exists())
+
+    def test_manual_start_rejects_saved_docker_target_overrides(self):
+        config = self.current / ".env"
+        assignment = "DOCKER_HOST=fixture-private-host\n"
+        config.write_text(assignment)
+        result = self.run_cli("start", TEST_OS="Darwin")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f"[bundle_docker_target_override] DOCKER_HOST in {config}", result.stderr)
+        self.assertNotIn("fixture-private-host", result.stderr)
+        self.assertEqual(config.read_text(), assignment)
         self.assertFalse(self.start_marker.exists())
 
     def test_retargeted_colima_context_blocks_the_bundle_start(self):

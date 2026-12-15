@@ -406,6 +406,9 @@ prepare_native_update_runtime() {
 }
 
 prepare_previous_runtime() {
+  if [ "$PLATFORM_OS" = macos ]; then
+    prepare_colima_bundle "$PREVIOUS_DIR" "$BUNDLE_DIR"
+  fi
   if [ -n "$UPDATE_RETRY_FLOOR" ]; then
     require_update_runtime
     return
@@ -426,7 +429,11 @@ prepare_previous_runtime() {
   COMPOSE_PROJECT=$_old_project
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
 
-  if [ "$PLATFORM_OS" = linux ]; then prepare_native_update_runtime; fi
+  if [ "$PLATFORM_OS" = macos ]; then
+    require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1
+  else
+    prepare_native_update_runtime
+  fi
   mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME. Repair access, then run: datacore update"
   DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) ||
     die "[update_backup_failed] Could not resolve the data directory. Repair DATACORE_HOME in $PREVIOUS_DIR/.env, then run: datacore update"
@@ -538,7 +545,7 @@ backup_before_update() {
 
   UPDATE_ACTIVE=1
   require_update_runtime
-  if ! stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1; then
+  if ! stop_update_stack "$PREVIOUS_DIR"; then
     require_update_runtime
     [ "$PLATFORM_OS" = macos ] ||
       recovery_failed update_backup_failed "Could not stop the previous stack. Stop Compose project '$COMPOSE_PROJECT' on the recorded Docker daemon."
@@ -637,6 +644,7 @@ prepare_env() {
   # costs nothing and leaves a complete .env behind; start_stack runs the same script again once the
   # map is in place.
   if [ ! -f .env ]; then
+    if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$BUNDLE_DIR"; fi
     _envlog="${TMPDIR:-/tmp}/datacore-env.$$.log"
     DATACORE_HOME="$DATA_HOME" DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 \
       ./install-datacore-local.sh >"$_envlog" 2>&1 || true
@@ -793,6 +801,7 @@ guard_start() {
     esac
   done
   [ "$#" -gt 0 ] || return 0
+  if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$UPDATE_CANDIDATE"; fi
   if [ "$(pwd -P)" != "$UPDATE_CANDIDATE" ] ||
     { [ -n "$workspace_env" ] && ! cmp -s "$workspace_env" "$UPDATE_CANDIDATE/.env"; }; then
     echo 'Previous stack restart blocked during the update.' >&2
@@ -856,6 +865,7 @@ startup_failed() {
 
 start_stack() {
   require_startup_gate
+  if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$BUNDLE_DIR" "$PREVIOUS_DIR"; fi
   cd "$BUNDLE_DIR" || die "Could not enter the bundle at $BUNDLE_DIR."
   if [ -n "$PREVIOUS_DIR" ]; then
     _cmd=./update-datacore-local.sh; set -- "$PREVIOUS_DIR"
@@ -881,6 +891,7 @@ start_stack() {
     # The callback runs before promotion. Record its result in this run's temp
     # directory and publish candidate-ready only after the bundle commits.
     _gate_script="$TMP/startup-gate.sh"
+    export PLATFORM_OS COLIMA_LIB
     startup_gate_functions >"$_gate_script"
     cat >>"$_gate_script" <<'RUN_STARTUP_GATE'
 B='' D='' R=''
@@ -942,6 +953,7 @@ RUN_STARTUP_GATE
 # installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
 # add` can enable any of them later without minting anything.
 lean_workers() {
+  if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$INSTALL_ROOT/current"; fi
   _w="$BIN_DIR/lib/worker.sh"
   if [ ! -f "$_w" ]; then
     die "The worker helper is missing at $_w. Re-run the installer to restore it."
@@ -1189,6 +1201,10 @@ doctor_report_ok() {
 }
 
 gate_on_doctor() {
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    . "$COLIMA_LIB"
+    prepare_colima_bundle "$BUNDLE_DIR"
+  fi
   _dlog="${TMPDIR:-/tmp}/datacore-doctor.$$.log"
   _doctor_status=0
   "$BUNDLE_DIR/doctor.sh" >"$_dlog" 2>&1 || _doctor_status=$?
@@ -1423,6 +1439,7 @@ register_clients() {
   fi
 
   if [ -d "$HOME/Library/Application Support/Claude" ] && [ -x "$BUNDLE_DIR/write-claude-desktop-config.sh" ]; then
+    if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$BUNDLE_DIR"; fi
     _dcfg="$HOME/Library/Application Support/Claude/claude_desktop_config.json"
     # The bundle's writer exits 0 having written a snippet *inside the bundle*; it never merges
     # into the user's config. So generate the snippet, then merge it here, then read it back.
@@ -1508,9 +1525,15 @@ install_command() {
     _downloaded=1
   done
   chmod +x "$CLI_STAGE/datacore"
-  if [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    ( . "$CLI_STAGE/lib/colima.sh" && command -v prepare_colima_bundle >/dev/null 2>&1 ) ||
+      die "[update_recovery_unavailable] This release must ship the current Colima helper."
+  fi
+  if [ -e "${UPDATE_STATE:-}" ] || [ -L "${UPDATE_STATE:-}" ] ||
+     { [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; }; then
     [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
-      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v require_update_state_v2 >/dev/null 2>&1 ) &&
+      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v require_update_state_v2 >/dev/null 2>&1 &&
+        { [ "${PLATFORM_OS:-}" != macos ] || command -v prepare_colima_update_targets >/dev/null 2>&1; } ) &&
       DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
         grep -qF '[--restore-backup]' ||
       die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
@@ -1537,10 +1560,6 @@ install_command() {
 
 # ---------------------------------------------------------------- 7. autostart at login
 #
-# Without this, Datacore only runs when the user remembers to start it — and an AI client launched
-# while it is down cannot reach the MCP server for that entire session, with no way to recover but
-# restarting the client. So autostart is the default, not an extra.
-#
 # The bundle ships a launchd agent, but its plist hardcodes a PATH of homebrew and system
 # directories. Every bundle script is `exec bun`, and a machine that had no bun got a private copy
 # in $BIN_DIR, which is on none of those paths — so the agent would fail at every login with
@@ -1553,12 +1572,20 @@ install_login_agent() {
     info "autostart at login is macOS-only here; start it yourself with: datacore start"
     return 0
   fi
-  _agent="$BUNDLE_DIR/install-macos-login-agent.sh"
+  _installed_bundle=$(CDPATH= cd -P "$INSTALL_ROOT/current" && pwd -P) ||
+    die "Could not resolve the installed bundle through $INSTALL_ROOT/current."
+  if ! launcher_supports_colima "$_installed_bundle"; then
+    # Update completion has already reported why its saved agent stayed off.
+    if [ -z "${PREVIOUS_DIR:-}" ]; then colima_login_off; fi
+    return 0
+  fi
+  prepare_colima_bundle "$_installed_bundle"
+  _agent="$_installed_bundle/install-macos-login-agent.sh"
   [ -x "$_agent" ] || { info "this bundle ships no login agent; start with: datacore start"; return 0; }
 
   _plist="$HOME/Library/LaunchAgents/com.datacore.local-edition.plist"
   _alog="${TMPDIR:-/tmp}/datacore-login-agent.$$.log"
-  if ! (cd "$BUNDLE_DIR" && DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$_agent") >"$_alog" 2>&1; then
+  if ! (cd "$_installed_bundle" && DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$_agent") >"$_alog" 2>&1; then
     warn "could not install the login agent; start Datacore yourself with: datacore start"
     info "$(tail -2 "$_alog" | tr '\n' ' ')"
     rm -f "$_alog"; return 0
@@ -1671,14 +1698,36 @@ EOF
 # ---------------------------------------------------------------- main
 
 main() {
+  case "$#:${1:-}" in
+    0:) CONFIRM_NO_DOCKER_DESKTOP_STACK=0 ;;
+    1:--confirm-no-docker-desktop-stack) CONFIRM_NO_DOCKER_DESKTOP_STACK=1 ;;
+    *) die "Usage: sh install.sh [--confirm-no-docker-desktop-stack]" ;;
+  esac
+  export CONFIRM_NO_DOCKER_DESKTOP_STACK
   say ""; say "${B}Installing Datacore${R}"
   step "Checking your machine";      detect_platform
+  _requested_bundle=''
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
+    # A pending transaction may have been created by a helper without the
+    # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
+    if [ "${PLATFORM_OS:-}" = macos ] && ! (
+      [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v prepare_colima_bundle >/dev/null 2>&1 &&
+        [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
+        command -v prepare_colima_update_targets >/dev/null 2>&1
+    ); then
+      step "Downloading";             download_and_verify
+      _requested_bundle=$BUNDLE_DIR
+      step "Installing the command";  install_command
+    fi
     step "Checking the update runtime"
     prepare_pending_update
   fi
-  step "Downloading";                download_and_verify
+  if [ -z "$_requested_bundle" ]; then
+    step "Downloading";              download_and_verify
+  else
+    BUNDLE_DIR=$_requested_bundle
+  fi
   if [ -z "$INSTALL_LOCK" ]; then
     lock_install
     check_recovery_pending
@@ -1694,12 +1743,16 @@ main() {
   fi
   step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
-  step "Installing the command";     install_command
+  if [ -z "$_requested_bundle" ]; then
+    step "Installing the command";   install_command
+  fi
+  if [ "${PLATFORM_OS:-}" = macos ]; then . "$COLIMA_LIB"; fi
   if [ -n "$PREVIOUS_DIR" ] && [ "${DATACORE_SKIP_START:-0}" = 1 ]; then
     info "Staged $BUNDLE_DIR. The previous version remains selected. Run datacore update to activate a new bundle."
     return
   fi
   if [ -z "$PREVIOUS_DIR" ] && [ "$PLATFORM_OS" = macos ]; then
+    prepare_colima_bundle "$BUNDLE_DIR"
     step "Preparing the runtime";     ensure_container_runtime
     ensure_bun
   fi

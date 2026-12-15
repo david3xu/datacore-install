@@ -30,8 +30,10 @@ Use this text in the Datacore 0.1.97 release notes.
 > Local Edition updates and same-version reinstalls now snapshot the database and Coordinator
 > configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
 > with no data skips the snapshot. Local Edition on macOS requires Colima. An update refuses
-> if Docker Desktop is running the Datacore stack. If the installer cannot verify runtime access,
-> shutdown, or the backup,
+> if Docker Desktop still has Datacore containers, including stopped ones. If Docker Desktop is
+> installed or configured but unreachable, the installer requires explicit confirmation that
+> the containers were removed or Docker Desktop was uninstalled. If the installer cannot verify
+> runtime access, shutdown, or the backup,
 > it holds starts and prints how to retry. After a verified backup, an early failure can restart
 > the previous release with its existing data. Once the candidate may have started, a failed
 > update stops the stack and prints the backup path. Retry with `datacore update` to keep the
@@ -69,6 +71,14 @@ set after the snapshot, and container-owned PostgreSQL data.
 
 ### macOS login launcher
 
+Ship `bundle-capabilities.txt` at the root of each extracted release bundle, alongside
+`install-macos-login-agent.sh`. The installer looks for the exact, case-sensitive line
+`launcher-colima-pinned` in that file. Write one capability per line with LF line endings and
+no leading or trailing spaces. Add this line to both architecture archives only after the
+launcher meets the Colima and recovery requirements below. The installer checks the bundle
+selected by `<install-root>/current` before registering the login agent or rearming a saved one.
+Without the line, automatic login start stays off and users can run `datacore start` manually.
+
 The 0.1.97 login launcher must use the default Colima profile. Set `DOCKER_CONTEXT=colima`
 and delete `DOCKER_HOST` in the environment passed to Docker and bundle children. Validate that
 the context points to `unix://$HOME/.colima/default/docker.sock` before contacting the daemon.
@@ -98,11 +108,17 @@ installs, run `<root>/bin/datacore start` with `DATACORE_INSTALL_ROOT` set to th
 starting Colima. The wrapper takes the install lock, checks the marker again, and checks for a
 competing Desktop stack before it starts Colima. Use the direct bundle start only for standalone
 bundles that have neither an installer wrapper nor an explicit installer root. Before starting
-Colima or launching a standalone bundle, issue a read-only `ps` against Docker Desktop's macOS
-user socket to check for running containers with the same Compose project label. If one is
-running, return `[docker_desktop_stack_running]` and direct the user to stop that stack in Docker
-Desktop. When an explicit installer root lacks its wrapper, ask the user to repair the installed
-command and return an error.
+Colima or launching a standalone bundle, issue a read-only `ps -a` against Docker Desktop's
+`desktop-linux` context or macOS user socket to check for containers with the same Compose
+project label. If any exist, return `[docker_desktop_stack_running]` and direct the user to remove
+the containers using the README move guide. If the app or context exists and the daemon is
+unreachable, keep automatic startup off. When an explicit installer root lacks its wrapper,
+ask the user to repair the installed command and return an error.
+
+Keep Docker target overrides out of generated or migrated bundle `.env` files. The macOS
+installer and wrapper reject saved `DOCKER_HOST`, `DOCKER_CONFIG` and Compose file or env-file
+selectors, and accept a saved `DOCKER_CONTEXT` only when it is exactly `colima`. The installer
+passes `DOCKER_CONTEXT=colima` and unsets `DOCKER_HOST` for bundle children.
 
 In `support/launchd/install-macos-login-agent.ts`, pass the resolved installer root into the plist
 when it invokes the launcher. Add optional `installRoot` to `LaunchAgentOptions` and emit the
@@ -111,7 +127,8 @@ XML-escaped `DATACORE_INSTALL_ROOT` beside `PATH` in
 installation command. In bundle tests, verify a pending marker causes zero Docker, Colima, and
 start calls, a marker created during the Docker wait prevents the final start, and a custom
 installer root uses its own wrapper and marker. Verify a conflicting active context and
-`DOCKER_HOST` cannot influence the Docker endpoint, and a running Desktop stack blocks startup.
+`DOCKER_HOST` cannot influence the Docker endpoint, and running or stopped Desktop containers
+block startup.
 
 ## Why it is a script
 

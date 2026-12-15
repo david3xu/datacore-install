@@ -97,10 +97,15 @@ invalid_update_state() {
     "Open an issue in this repository and include the recovery marker path: $UPDATE_STATE"
 }
 
+prepare_colima_update_targets() {
+  prepare_colima_bundle "${PREVIOUS_DIR:-}" "${BUNDLE_DIR:-}"
+}
+
 activate_update_runtime() {
   if [ "$PLATFORM_OS" = macos ]; then
     [ -f "$COLIMA_LIB" ] || die "[update_recovery_unavailable] The Colima helper is missing. Re-run the installer to restore it."
     . "$COLIMA_LIB"
+    prepare_colima_update_targets
     ensure_colima_runtime "$COMPOSE_PROJECT"
   elif [ "$UPDATE_PHASE" != runtime-pending ]; then
     # Pin the native Docker endpoint during recovery even if the active context changed.
@@ -162,7 +167,8 @@ recovery_failed() {
 }
 
 stop_update_stack() (
-  cd "$1" && COMPOSE_PROFILES=litellm ./stop-datacore-local.sh
+  if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$1"; fi
+  cd "$1" && COMPOSE_PROFILES=litellm ./stop-datacore-local.sh >> "$RECOVERY_LOG" 2>&1
 )
 
 list_running_update_containers() {
@@ -177,7 +183,7 @@ stop_recovery_stack() {
   # The bundle stops host helpers and runs Compose stop. A failed upgrade may
   # have reverted its .env. Check the recorded project directly for survivors.
   require_update_runtime
-  stop_update_stack "$1" >> "$RECOVERY_LOG" 2>&1 ||
+  stop_update_stack "$1" ||
     warn "The stop helper for ${1##*/} failed. See $RECOVERY_LOG."
   list_running_update_containers || return 1
   if [ -n "$_running" ]; then
@@ -226,8 +232,9 @@ require_restore_destination() {
 }
 
 supports_installer_restore() (
-  cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --supports-installer-restore-v2
-) >> "$RECOVERY_LOG" 2>&1
+  if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$PREVIOUS_DIR"; fi
+  cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --supports-installer-restore-v2 >> "$RECOVERY_LOG" 2>&1
+)
 
 restore_pending() {
   die "[update_restore_pending] A restore was interrupted or could have changed live data." \
@@ -253,6 +260,7 @@ restore_previous_backup() {
       "Full output: $RECOVERY_LOG"
   fi
   require_update_runtime
+  if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$PREVIOUS_DIR"; fi
   write_update_phase restoring ||
     recovery_failed rollback_state_failed "Could not record the requested restore."
   if (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --installer-restore "$PRE_UPDATE_BACKUP" "$DATA_HOME") >> "$RECOVERY_LOG" 2>&1; then
@@ -283,6 +291,7 @@ try_start_previous_version() {
     docker load -i "$_image" >> "$RECOVERY_LOG" 2>&1 || return 1
   done
   require_update_runtime
+  if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$PREVIOUS_DIR"; fi
   _previous_problem="The previous version could not start."
   (
     cd "$PREVIOUS_DIR" || exit 1
@@ -411,6 +420,11 @@ suspend_update_login_agent() {
 
 resume_update_login_agent() {
   [ "${PLATFORM_OS:-}" = macos ] || return 0
+  if [ "${DATACORE_SKIP_LOGIN_AGENT:-0}" = 1 ] ||
+     ! launcher_supports_colima "$INSTALL_ROOT/current"; then
+    suspend_update_login_agent
+    return
+  fi
   login_agent_paths
   if [ -f "$SUSPENDED_PLIST" ]; then
     [ ! -e "$LOGIN_PLIST" ] || return 1
@@ -419,7 +433,8 @@ resume_update_login_agent() {
     [ -f "$LOGIN_PLIST" ] && ! login_agent_loaded || return 0
     _rearm_plist=$LOGIN_PLIST
   fi
-  # Rollback can select a bundle whose launcher predates the Colima policy.
+  # A saved plist can refer to a different version. Start the selected bundle
+  # through the wrapper, which takes the install lock and checks the hold.
   [ -x "$BIN_DIR/datacore" ] &&
     plutil -replace ProgramArguments.0 -string "$BIN_DIR/datacore" "$_rearm_plist" &&
     { plutil -replace ProgramArguments.1 -string start "$_rearm_plist" 2>/dev/null ||
@@ -445,12 +460,23 @@ finish_update_recovery() {
   repair_update_login_agent
   sync_recovery_path "$INSTALL_ROOT" ||
     recovery_failed rollback_state_failed "Could not sync the cleared recovery marker."
+  if [ "$PLATFORM_OS" = macos ] && [ "${DATACORE_SKIP_LOGIN_AGENT:-0}" != 1 ] &&
+     ! launcher_supports_colima "$INSTALL_ROOT/current"; then
+    colima_login_off
+  fi
 }
 
 recover_main() {
   set -eu
-  case "$#:${1:-}" in 0:|1:--restore-backup) ;; *) printf 'Usage: datacore recover [--restore-backup]\n' >&2; exit 2 ;; esac
-  RECOVERY_OPTION=${1:-}
+  RECOVERY_OPTION=''
+  CONFIRM_NO_DOCKER_DESKTOP_STACK=0
+  for _recover_arg do
+    case "$_recover_arg:$RECOVERY_OPTION:$CONFIRM_NO_DOCKER_DESKTOP_STACK" in
+      --restore-backup::*) RECOVERY_OPTION=--restore-backup ;;
+      --confirm-no-docker-desktop-stack:*:0) CONFIRM_NO_DOCKER_DESKTOP_STACK=1 ;;
+      *) printf 'Usage: datacore recover [--restore-backup] [--confirm-no-docker-desktop-stack]\n' >&2; exit 2 ;;
+    esac
+  done
   INSTALL_ROOT=$DATACORE_INSTALL_ROOT
   BIN_DIR="$INSTALL_ROOT/bin"
   COLIMA_LIB="$BIN_DIR/lib/colima.sh"
@@ -461,9 +487,12 @@ recover_main() {
   if [ "$(uname -s)" = Darwin ]; then PLATFORM_OS=macos; fi
   if ! update_pending; then
     if [ "$PLATFORM_OS" = macos ]; then
+      . "$COLIMA_LIB"
       login_agent_paths
-      if [ -f "$SUSPENDED_PLIST" ] || { [ -f "$LOGIN_PLIST" ] && ! login_agent_loaded; }; then
+      if [ "${DATACORE_SKIP_LOGIN_AGENT:-0}" != 1 ] && launcher_supports_colima "$INSTALL_ROOT/current" &&
+         { [ -f "$SUSPENDED_PLIST" ] || { [ -f "$LOGIN_PLIST" ] && ! login_agent_loaded; }; }; then
         COMPOSE_PROJECT=${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}
+        prepare_colima_bundle "$INSTALL_ROOT/current"
         activate_update_runtime
       fi
     fi
