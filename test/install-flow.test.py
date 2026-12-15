@@ -27,9 +27,9 @@ def function(name):
     return match.group(0)
 
 
-def shell(code, home):
+def shell(code, home, *, tmpdir=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DATACORE_")}
-    env.update(HOME=str(home), TMPDIR=str(home))
+    env.update(HOME=str(home), TMPDIR=str(home if tmpdir is None else tmpdir))
     return subprocess.run(
         ["sh", "-c", "set -eu\n" + code], cwd=REPO, env=env,
         text=True, input="", capture_output=True,
@@ -171,7 +171,8 @@ class InstallFlowTests(unittest.TestCase):
         for directory in (previous / "images", target, data / "postgres", data / "coordinator"):
             directory.mkdir(parents=True)
         (root / "current").symlink_to(previous, target_is_directory=True)
-        (data / ".last-good-bundle").write_text(f"{previous}\n")
+        # The shipped bundle records the resolved version directory.
+        (data / ".last-good-bundle").write_text(f"{previous.resolve()}\n")
         (data / "postgres/ledger").write_text("006\n")
         (data / "coordinator/executors.json").write_text("previous executors\n")
         (previous / "images/runtime.tar").touch()
@@ -255,6 +256,7 @@ class InstallFlowTests(unittest.TestCase):
               esac
             )
             compose "$PWD" up -d --pull never postgres runtime
+            if [ -n "${TEST_TMPDIR_LINK:-}" ]; then rm "$TEST_TMPDIR_LINK"; fi
             if [ "${FAIL_BEFORE_GATE:-0}" = 1 ] || ! sh -eu "$DATACORE_LOCAL_EDITION_STARTUP_GATE"; then
               # Mirror the bundle's own rollback before the outer installer has control again.
               ln -sfn "$1" "$root/current"
@@ -266,7 +268,7 @@ class InstallFlowTests(unittest.TestCase):
         """)
         return root, previous, target, data, executable
 
-    def run_transactional_startup(self, fixture, report, setup=""):
+    def run_transactional_startup(self, fixture, report, setup="", *, tmpdir=None):
         _, _, target, _, executable = fixture
         executable(target / "doctor.sh", 'echo "candidate doctor" >> "$HOME/calls"\n'
                    f'printf "%s" {shlex.quote(report)}\nexit 1\n')
@@ -285,7 +287,7 @@ class InstallFlowTests(unittest.TestCase):
             install_login_agent() { :; }
             summarise_projects() { :; }
             print_summary() { :; }
-        """ + setup + '\nmain "$@"\n', self.home)
+        """ + setup + '\nmain "$@"\n', self.home, tmpdir=tmpdir)
 
     def test_outer_doctor_failure_restores_before_starting_previous_version(self):
         original_home = self.home
@@ -315,6 +317,28 @@ class InstallFlowTests(unittest.TestCase):
             "backup", "candidate start and migrate", "stop", "restore",
             "load previous image", "start previous", "previous doctor",
         ])
+
+    def test_update_rolls_back_with_a_symlinked_tmpdir_containing_spaces(self):
+        fixture = self.prepare_upgrade()
+        root, previous, _, data, _ = fixture
+        physical_temp = self.home / "physical temp"
+        physical_temp.mkdir()
+        temp_link = self.home / "linked temp"
+        temp_link.symlink_to(physical_temp.resolve(), target_is_directory=True)
+        # Remove the alias after migration to check that the rollback marker and logs stay reachable.
+        result = self.run_transactional_startup(
+            fixture, BLOCKING, f"export TEST_TMPDIR_LINK={shlex.quote(str(temp_link))}", tmpdir=temp_link,
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("health checks did not pass", result.stderr)
+        self.assertIn("Rollback restored the database and verified", result.stderr)
+        self.assertEqual((self.home / "calls").read_text().splitlines(), [
+            "backup", "candidate start and migrate", "candidate doctor", "stop", "restore",
+            "load previous image", "start previous", "previous doctor",
+        ])
+        self.assertEqual((root / "current").resolve(), previous.resolve())
+        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+        self.assertFalse((root / ".pre-update-backup").exists())
 
     def test_preflight_failure_leaves_the_previous_database_and_stack_in_place(self):
         fixture = self.prepare_upgrade()

@@ -279,7 +279,12 @@ point_current_at() {
 }
 
 download_and_verify() {
-  TMP=$(mktemp -d); trap cleanup_install EXIT
+  # Use the physical temp directory for the startup guard, rollback marker and logs,
+  # so they stay reachable if the original TMPDIR symlink changes during the update.
+  TMPDIR=$(CDPATH= cd -P "${TMPDIR:-/tmp}" && pwd -P) || die "Could not resolve the temporary directory."
+  export TMPDIR
+  TMP=$(mktemp -d) || die "Could not create a temporary directory."
+  trap cleanup_install EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   if [ "$VERSION" = latest ]; then rel="$RELEASE_BASE/latest/download"; else rel="$RELEASE_BASE/download/$VERSION"; fi
