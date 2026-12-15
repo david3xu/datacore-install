@@ -909,21 +909,46 @@ ensure_front_door_identity() {
   fi
 }
 
-claude_desktop_merge_diagnostic() {
-  # Keep these exit codes in sync with lib/install-desktop-entry.py.
-  case "$1" in
-    11) printf '%s\n' 'The Claude Desktop merge helper received incorrect arguments.' ;;
-    12) printf '%s\n' 'could not read the generated Claude Desktop entry' ;;
-    13) printf '%s\n' 'could not read claude_desktop_config.json' ;;
-    14) printf '%s\n' 'claude_desktop_config.json is not a JSON object' ;;
-    15) printf '%s\n' 'claude_desktop_config.json has a non-object "mcpServers"' ;;
-    16) printf '%s\n' 'could not rewrite claude_desktop_config.json' ;;
-    17) printf '%s\n' 'wrote claude_desktop_config.json but could not read it back' ;;
-    18) printf '%s\n' 'claude_desktop_config.json has no "mcpServers" object after writing' ;;
-    19) printf '%s\n' 'the generated entry does not match the saved Claude Desktop config' ;;
-    20) printf '%s\n' 'an existing MCP server is missing from the saved Claude Desktop config' ;;
-    *) printf '%s\n' 'The Claude Desktop merge helper failed unexpectedly.' ;;
-  esac
+# Write the command from this installer so it also works with older release assets.
+write_desktop_registration_command() {
+  cat > "$BIN_DIR/retry-claude-desktop-registration" <<'DESKTOP_REGISTRATION'
+#!/bin/sh
+set -eu
+
+install_root=$(CDPATH='' cd -L "$(dirname "$0")/.." && pwd)
+helper="$install_root/bin/lib/install-desktop-entry.py"
+# The installer passes the bundle it just staged. A manual retry uses current.
+bundle=${1:-"$install_root/current"}
+config="$HOME/Library/Application Support/Claude/claude_desktop_config.json"
+
+status=0
+if [ -f "$helper" ]; then
+  python3 -I "$helper" "$config" "$bundle/generated/claude-desktop.mcp.json" >/dev/null 2>&1 || status=$?
+else
+  status=127
+fi
+
+# Keep these codes in sync with lib/install-desktop-entry.py.
+case "$status" in
+  0) printf '%s\n' 'registered with Claude Desktop'; exit 0 ;;
+  1)
+    printf '%s\n' 'the generated Claude Desktop entry named no server; skipped'
+    if [ "$#" -eq 0 ]; then exit 0; fi
+    exit 1
+    ;;
+  2) diagnostic='The Claude Desktop merge helper received incorrect arguments.' ;;
+  3) diagnostic='The Claude Desktop merge helper could not read or write a required file.' ;;
+  14) diagnostic='claude_desktop_config.json is not a JSON object' ;;
+  15) diagnostic='claude_desktop_config.json has a non-object "mcpServers"' ;;
+  18) diagnostic='claude_desktop_config.json has no "mcpServers" object after writing' ;;
+  19) diagnostic='the generated entry does not match the saved Claude Desktop config' ;;
+  20) diagnostic='an existing MCP server is missing from the saved Claude Desktop config' ;;
+  *) diagnostic='The Claude Desktop merge helper failed unexpectedly.' ;;
+esac
+printf '%s\n' "$diagnostic" >&2
+exit "$status"
+DESKTOP_REGISTRATION
+  chmod +x "$BIN_DIR/retry-claude-desktop-registration"
 }
 
 register_clients() {
@@ -1010,25 +1035,21 @@ register_clients() {
       info "python3 not available; merge $_dsnip into $_dcfg yourself"
     else
       _dmexit=0
-      {
-        python3 -I "$BIN_DIR/lib/install-desktop-entry.py" "$_dcfg" "$_dsnip"
-      } >/dev/null 2>&1 || _dmexit=$?
+      _dmmessage=$("$BIN_DIR/retry-claude-desktop-registration" "$BUNDLE_DIR" 2>&1) || _dmexit=$?
       if [ "$_dmexit" -eq 0 ]; then
-        ok "registered with Claude Desktop"
+        ok "$_dmmessage"
         REGISTERED="${REGISTERED:+$REGISTERED, }Claude Desktop"
-      elif [ "$_dmexit" -eq 10 ]; then
-        info "the generated Claude Desktop entry named no server; skipped"
+      elif [ "$_dmexit" -eq 1 ]; then
+        info "$_dmmessage"
       else
-        _dmdiagnostic=$(claude_desktop_merge_diagnostic "$_dmexit")
         _dmstatus="Claude Desktop registration failed."
         if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
           _dmversion=${BUNDLE_DIR##*/}
           _dmstatus="Datacore ${_dmversion#datacore-local-edition-} was promoted. $_dmstatus"
         fi
-        die "$_dmstatus" "$_dmdiagnostic" \
-          'Set install_root to the absolute path of the install you updated, then retry the merge:' \
-          '  cd -P "$install_root/current" &&' \
-          '    python3 -I "$install_root/bin/lib/install-desktop-entry.py" "$HOME/Library/Application Support/Claude/claude_desktop_config.json" generated/claude-desktop.mcp.json 2>/dev/null'
+        die "$_dmstatus" "$_dmmessage" \
+          'Set install_root to the absolute path of the install you updated, then run this command.' \
+          '  "$install_root/bin/retry-claude-desktop-registration"'
       fi
     fi
   fi
@@ -1089,6 +1110,7 @@ install_command() {
     _downloaded=1
   done
   chmod +x "$BIN_DIR/datacore"
+  write_desktop_registration_command
 
   if [ "$_downloaded" = 1 ]; then info "downloaded the datacore command from the release"; fi
   [ -x "$BIN_DIR/datacore" ] || die "The datacore command did not land at $BIN_DIR/datacore." \

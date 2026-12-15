@@ -608,8 +608,9 @@ jobs:
           set -eu
           M=lib/install-desktop-entry.py
           T=$(mktemp -d)
+          trap 'rm -rf "$T"' EXIT
           fail() { echo "::error::$1"; exit 1; }
-          try() { set +e; python3 -I "$M" "$1" "$2" >"$T/out" 2>&1; printf '%s' "$?"; set -e; }
+          try() { status=0; python3 -I "$M" "$@" >/dev/null 2>&1 || status=$?; printf '%s' "$status"; }
 
           printf '%s' '{"mcpServers":{"datacore":{"command":"/opt/dc/current/support/x.sh"}}}' > "$T/snip.json"
 
@@ -634,7 +635,15 @@ jobs:
 
           printf '%s' '{"mcpServers":{}}' > "$T/empty.json"
           [ "$(try "$T/empty.json" "$T/empty.json")" = 1 ] || fail "a snippet naming no server should exit 1"
+          [ "$(try)" = 2 ] || fail "wrong usage should exit 2"
           [ "$(try "$T/empty.json" "$T/missing.json")" = 3 ] || fail "an unreadable snippet should exit 3"
+          printf '%s' '{' > "$T/invalid.json"
+          [ "$(try "$T/invalid.json" "$T/snip.json")" = 3 ] || fail "an unreadable config should exit 3"
+
+          printf '%s' '[]' > "$T/not-object.json"
+          [ "$(try "$T/not-object.json" "$T/snip.json")" = 14 ] || fail "a non-object config should exit 14"
+          printf '%s' '{"mcpServers":null}' > "$T/invalid-servers.json"
+          [ "$(try "$T/invalid-servers.json" "$T/snip.json")" = 15 ] || fail "a non-object mcpServers should exit 15"
 
           # A failed rewrite must leave the user's config exactly as it was.
           printf '%s' '{"mcpServers":{"keep":{"command":"k"}}}' > "$T/f.json"
@@ -644,9 +653,31 @@ jobs:
           cmp -s "$T/f.json" "$T/f.expected" || fail "a failed merge damaged the config"
           [ -z "$(find "$T" -name '.datacore-mcp-*')" ] || fail "a temp file was left behind"
 
-          set +e; python3 -I "$M" >/dev/null 2>&1; u=$?; set -e
-          [ "$u" = 2 ] || fail "wrong usage should exit 2"
-          echo "merger holds: 0 merged, 1 nothing named, 2 usage, 3 unreadable/unwritable"
+          # Simulate readback failures without racing a concurrent config writer.
+          python3 -I - "$M" "$T" <<'PY'
+          from pathlib import Path
+          import runpy
+          import sys
+          from unittest.mock import patch
+
+          main = runpy.run_path(sys.argv[1])["main"]
+          root = Path(sys.argv[2])
+          config = root / "readback.json"
+          entry = {"command": "/opt/dc/current/support/x.sh"}
+          for readback, expected in (
+              (OSError("readback failed"), 3),
+              ({"mcpServers": None}, 18),
+              ({"mcpServers": {"other": {}, "datacore": {}}}, 19),
+              ({"mcpServers": {"datacore": entry}}, 20),
+          ):
+              config.write_text('{"mcpServers":{"other":{}}}')
+              with patch("json.load", side_effect=[
+                  {"mcpServers": {"datacore": entry}}, {"mcpServers": {"other": {}}}, readback
+              ]):
+                  status = main(config, root / "snip.json")
+              assert status == expected, (status, expected)
+          PY
+          echo "Merger exit codes verified (0–3, 14–15, 18–20)"
 
   runtime-ownership:
     name: a healthy port is not accepted as proof of our runtime

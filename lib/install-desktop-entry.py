@@ -18,17 +18,13 @@ import os
 import sys
 import tempfile
 
-# Leave 1 and 2 for Python's own failures, such as a traceback or a missing script.
-# Keep these codes in sync with register_clients and claude_desktop_merge_diagnostic in install.sh.
+# Preserve the 0–3 contract used by older releases. Specific diagnostics start at 10.
 MERGED = 0
-NOTHING = 10
-USAGE = 11
-SNIPPET_READ_FAILED = 12
-CONFIG_READ_FAILED = 13
+NOTHING = 1
+USAGE = 2
+IO_FAILED = 3
 CONFIG_NOT_OBJECT = 14
 SERVERS_NOT_OBJECT = 15
-CONFIG_WRITE_FAILED = 16
-CONFIG_READBACK_FAILED = 17
 SAVED_SERVERS_NOT_OBJECT = 18
 SAVED_ENTRY_MISMATCH = 19
 SAVED_SERVER_MISSING = 20
@@ -39,7 +35,7 @@ def main(config_path: str, snippet_path: str) -> int:
         with open(snippet_path) as handle:
             snippet = json.load(handle)
     except (OSError, ValueError, RecursionError):
-        return SNIPPET_READ_FAILED
+        return IO_FAILED
 
     incoming = snippet.get("mcpServers") if isinstance(snippet, dict) else None
     if not isinstance(incoming, dict) or not incoming:
@@ -53,7 +49,7 @@ def main(config_path: str, snippet_path: str) -> int:
             with open(config_path) as handle:
                 config = json.load(handle)
         except (OSError, ValueError, RecursionError):
-            return CONFIG_READ_FAILED
+            return IO_FAILED
         if not isinstance(config, dict):
             return CONFIG_NOT_OBJECT
 
@@ -81,7 +77,7 @@ def main(config_path: str, snippet_path: str) -> int:
         if tmp_path:
             with suppress(OSError):
                 os.unlink(tmp_path)
-        return CONFIG_WRITE_FAILED
+        return IO_FAILED
 
     # Read it back. Reporting a merge that is not in the file is the failure this whole change
     # exists to stop.
@@ -89,7 +85,7 @@ def main(config_path: str, snippet_path: str) -> int:
         with open(config_path) as handle:
             written = json.load(handle)
     except (OSError, ValueError, RecursionError):
-        return CONFIG_READBACK_FAILED
+        return IO_FAILED
     final = written.get("mcpServers") if isinstance(written, dict) else None
     if not isinstance(final, dict):
         return SAVED_SERVERS_NOT_OBJECT

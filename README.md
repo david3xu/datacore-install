@@ -68,17 +68,15 @@ Verdicts can include reported check results (R-3a, #99). See the
 
 ### Retry Claude Desktop registration
 
-After fixing the reported error, retry the merge with the snippet the
-installer already generated. Use the same `install_root` you updated.
+After fixing the reported error, set `install_root` to the absolute path of
+the install you updated and run its retry command.
 
 ```sh
-cd -P "$install_root/current" &&
-  python3 -I "$install_root/bin/lib/install-desktop-entry.py" \
-    "$HOME/Library/Application Support/Claude/claude_desktop_config.json" \
-    generated/claude-desktop.mcp.json 2>/dev/null
+"$install_root/bin/retry-claude-desktop-registration"
 ```
 
-Restart Claude Desktop after the merge succeeds.
+The command uses the current bundle's generated snippet and reports the
+result from the helper's exit code. Restart Claude Desktop after the merge succeeds.
 
 ## What you need first
 
