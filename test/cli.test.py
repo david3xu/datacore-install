@@ -22,6 +22,14 @@ class CliGuardTests(unittest.TestCase):
         self.install_root = self.home / ".datacore"
         self.current = self.install_root / "current"
         self.current.mkdir(parents=True)
+        self.cli = self.home / "cli/datacore"
+        (self.cli.parent / "lib").mkdir(parents=True)
+        self.cli.write_text(DATACORE.read_text())
+        colima_helper = (REPO / "lib/colima.sh").read_text()
+        (self.cli.parent / "lib/colima.sh").write_text(colima_helper.replace(
+            " /Applications/Docker.app /var/run/docker.sock",
+            ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"',
+        ))
 
         self.backup_marker = self.home / "backup-invoked"
         self.restore_marker = self.home / "restore-invoked"
@@ -70,10 +78,12 @@ set -eu
 test "$DOCKER_HOST" = "unix://$TEST_REAL_HOME/.colima/default/docker.sock"
 test "${DOCKER_CONTEXT+x}" != x
 case "$*" in
-  'context inspect desktop-linux')
-    test "${TEST_DESKTOP_OFFLINE:-0}" = 1
-    exit $? ;;
-  '--context desktop-linux '*)
+  'context ls --format {{.Name}}|{{.DockerEndpoint}}')
+    if [ "${TEST_DESKTOP_OFFLINE:-0}" = 1 ]; then
+      printf '%s\n' "desktop-linux|unix://$TEST_REAL_HOME/.docker/run/docker.sock"
+    fi
+    exit 0 ;;
+  "--host unix://$TEST_REAL_HOME/.docker/run/docker.sock "*)
     exit 1 ;;
 esac
 case "$*" in
@@ -112,7 +122,7 @@ touch "$HOME/colima-socket-ready"
             **test_env,
         }
         return subprocess.run(
-            ["sh", str(DATACORE), *args],
+            ["sh", str(self.cli), *args],
             cwd=self.home,
             env=env,
             capture_output=True,
@@ -185,15 +195,25 @@ touch "$HOME/colima-socket-ready"
         self.assertTrue((self.home / "colima-invoked").exists())
         self.assertFalse(self.start_marker.exists())
 
-    def test_manual_start_can_confirm_an_offline_desktop_for_one_invocation(self):
+    def test_manual_start_can_record_and_reuse_clearance_for_an_offline_desktop(self):
         options = {"TEST_OS": "Darwin", "TEST_DESKTOP_OFFLINE": "1"}
+        clearance = self.install_root / ".docker-desktop-cleared"
+        clearance.symlink_to(self.home)
         result = self.run_cli("start", **options)
         self.assertIn("[docker_desktop_unverified]", result.stderr)
         self.assertFalse(self.start_marker.exists())
+        self.assertTrue(clearance.is_symlink())
         result = self.run_cli("start", "--confirm-no-docker-desktop-stack", **options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(clearance.is_file())
+        self.assertFalse(clearance.is_symlink())
+        self.assertTrue(self.start_marker.exists())
+        self.start_marker.unlink()
+        result = self.run_cli("start", **options)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.start_marker.exists())
         self.start_marker.unlink()
+        clearance.unlink()
         result = self.run_cli("start", **options)
         self.assertIn("[docker_desktop_unverified]", result.stderr)
         self.assertFalse(self.start_marker.exists())

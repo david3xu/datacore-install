@@ -1759,6 +1759,7 @@ main() {
     # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
     if [ "${PLATFORM_OS:-}" = macos ] && ! (
       [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
+        command -v record_desktop_clearance >/dev/null 2>&1 &&
         [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
         command -v require_update_launch_runtime >/dev/null 2>&1
     ); then

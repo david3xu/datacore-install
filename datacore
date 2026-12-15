@@ -29,6 +29,7 @@ C="$ROOT/current"
 # than letting each one fall back to ~/.datacore. Without this, `datacore uninstall` run from an
 # install in a non-default location would target the default location instead.
 DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
+CONFIRM_NO_DOCKER_DESKTOP_STACK=0
 
 # The bundle's scripts resolve their compose project from DATACORE_LOCAL_COMPOSE_PROJECT and default
 # it to "datacore-local". An install created with a different project name would otherwise have its
@@ -135,9 +136,9 @@ with_colima() {
       if [ -n "$_saved_project" ]; then export_colima_project "$_saved_project"; fi
       case "$_colima_mode" in
         start)
-          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1
+          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" "$ROOT" || exit 1
           ensure_colima_runtime
-          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1 ;;
+          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" "$ROOT" || exit 1 ;;
         remove)
           if _pinned_host=$(select_colima_target && colima_reachable && printf '%s\n' "$DOCKER_HOST"); then
             unset DOCKER_CONTEXT

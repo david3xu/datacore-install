@@ -103,32 +103,108 @@ colima_unavailable() {
     'Run: env -u COLIMA_HOME colima start --profile default --activate=false'
 }
 
-require_no_desktop_stack() (
-  _project=$1
-  select_colima_target
-  HOME=$_colima_home
-  export HOME
+desktop_path_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+is_desktop_socket_path() {
+  case "$1" in
+    "$_desktop_socket"|"$_desktop_data/Data/docker.sock"|"$_desktop_data/Data/docker.raw.sock") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+has_desktop_context_metadata() {
+  for _name in desktop-linux desktop; do
+    _hash=$(printf '%s' "$_name" | shasum -a 256 2>/dev/null) || return 1
+    if desktop_path_exists "$HOME/.docker/contexts/meta/${_hash%% *}/meta.json"; then return 0; fi
+  done
+  return 1
+}
+
+docker_desktop_socket() (
+  _system_app=$1
+  _system_socket=$2
   _desktop_socket="$HOME/.docker/run/docker.sock"
-  # When the app or its socket is present, probe Desktop's own socket even
-  # if the user has retargeted the desktop-linux context.
-  if [ -e "$_desktop_socket" ] || [ -L "$_desktop_socket" ] ||
-     [ -d /Applications/Docker.app ] || [ -d "$HOME/Applications/Docker.app" ]; then
-    set -- --host "unix://$_desktop_socket"
-  elif docker context inspect desktop-linux >/dev/null 2>&1; then
-    set -- --context desktop-linux
-  else
+  _desktop_data="$HOME/Library/Containers/com.docker.docker"
+  if desktop_path_exists "$_desktop_socket"; then
+    printf '%s\n' "$_desktop_socket"
     exit 0
   fi
+  if _link=$(readlink "$_system_socket" 2>/dev/null); then
+    case "$_link" in /*) ;; *) _link="${_system_socket%/*}/$_link" ;; esac
+    if ! is_desktop_socket_path "$_link" && _parent=$(cd -P "${_link%/*}" 2>/dev/null && pwd -P); then
+      _link="$_parent/${_link##*/}"
+    fi
+    if is_desktop_socket_path "$_link"; then
+      printf '%s\n' "$_link"
+      exit 0
+    fi
+  fi
+
+  _named_context=0
+  _contexts=$(docker context ls --format '{{.Name}}|{{.DockerEndpoint}}' 2>/dev/null) || _contexts=''
+  while IFS='|' read -r _name _endpoint; do
+    case "$_name" in desktop-linux|desktop) _named_context=1 ;; esac
+    case "$_endpoint" in
+      unix://*)
+        _path=${_endpoint#unix://}
+        if is_desktop_socket_path "$_path"; then
+          printf '%s\n' "$_path"
+          exit 0
+        fi ;;
+    esac
+  done <<EOF
+$_contexts
+EOF
+  # A Desktop context can be retargeted. Its name is evidence of installation,
+  # but only a Desktop socket can provide clearance.
+  if [ "$_named_context" = 1 ] || has_desktop_context_metadata ||
+     desktop_path_exists "$_system_app" || desktop_path_exists "$HOME/Applications/Docker.app" ||
+     desktop_path_exists "$_desktop_data"; then
+    printf '%s\n' "$_desktop_socket"
+  else
+    exit 1
+  fi
+)
+
+desktop_clearance_recorded() { [ ! -L "$1" ] && [ -f "$1" ]; }
+
+record_desktop_clearance() (
+  _marker=$1
+  if desktop_clearance_recorded "$_marker"; then exit 0; fi
+  if [ -L "$_marker" ] || [ ! -d "$_marker" ]; then
+    if _temp=$(mktemp "$_marker.XXXXXXXX"); then
+      trap 'rm -f "$_temp"' EXIT
+      # Use the platform's no-follow rename so a symlink to a directory is replaced.
+      if mv -fh "$_temp" "$_marker" 2>/dev/null || mv -fT "$_temp" "$_marker"; then exit 0; fi
+    fi
+  fi
+  die "[docker_desktop_clearance_failed] Could not record Docker Desktop clearance at $_marker."
+)
+
+require_no_desktop_stack() (
+  _project=$1
+  _desktop_marker=${2:-${INSTALL_ROOT:-$DATACORE_INSTALL_ROOT}}/.docker-desktop-cleared
+  select_colima_target
+  HOME=$_colima_home
+  DOCKER_CONFIG="$HOME/.docker"
+  export HOME DOCKER_CONFIG
+  _desktop_socket=$(docker_desktop_socket /Applications/Docker.app /var/run/docker.sock) || exit 0
+  set -- --host "unix://$_desktop_socket"
   _move_guide="https://github.com/david3xu/datacore-install#move-an-existing-macos-install-from-docker-desktop-to-colima"
   if _desktop_containers=$(docker "$@" ps -a -q \
     --filter "label=com.docker.compose.project=$_project" 2>/dev/null); then
     [ -z "$_desktop_containers" ] ||
       die "[docker_desktop_stack_running] Docker Desktop has Datacore containers for Compose project '$_project'." \
         "Stop and remove that stack in Docker Desktop without deleting its data. Follow the README move guide: $_move_guide"
+    record_desktop_clearance "$_desktop_marker"
   elif docker "$@" info >/dev/null 2>&1; then
     die "[docker_desktop_stack_check_failed] Could not list Datacore containers in Docker Desktop." \
       "Restore access to the container list and retry. Follow the README move guide: $_move_guide"
-  elif [ "${CONFIRM_NO_DOCKER_DESKTOP_STACK:-0}" != 1 ]; then
+  elif desktop_clearance_recorded "$_desktop_marker"; then
+    exit 0
+  elif [ "${CONFIRM_NO_DOCKER_DESKTOP_STACK:-0}" = 1 ]; then
+    record_desktop_clearance "$_desktop_marker"
+  else
     die "[docker_desktop_unverified] Docker Desktop is installed or configured, but its daemon is unreachable." \
       "Open Docker Desktop once so Datacore can verify there are no Datacore containers. If present, remove them without deleting data. Follow the README move guide: $_move_guide" \
       "If you already removed the Datacore containers from Docker Desktop or uninstalled Docker Desktop, re-run with --confirm-no-docker-desktop-stack."

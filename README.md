@@ -153,7 +153,7 @@ endings, one uppercase `KEY=value` assignment per line and an optional `export `
 include stopped containers. Complete step 1 before retrying. If you see
 `[docker_desktop_unverified]`, open Docker Desktop once so the installer can check for Datacore
 containers, and remove any it finds. If you already removed the containers or uninstalled
-Docker Desktop, you can confirm that for a single run of the installer.
+Docker Desktop, you can confirm that when you run the installer.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/main/install.sh |
@@ -161,6 +161,9 @@ curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/main/inst
 ```
 
 The same flag works with `datacore update`, `datacore recover`, and `datacore start`.
+When Docker Desktop is detected, a successful check or an explicit confirmation for an
+unreachable Desktop records clearance in `<install-root>/.docker-desktop-cleared`. You can
+then quit Desktop. Remove the marker before recreating any Datacore containers in Docker Desktop.
 
 You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
 scripts run on bun; if your machine has none, the installer puts a private copy in
