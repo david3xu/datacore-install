@@ -160,7 +160,7 @@ docker_desktop_probe_targets() (
   bun -e '
     const fs = require("node:fs");
     const { createHash } = require("node:crypto");
-    const { basename, dirname, isAbsolute, join, resolve } = require("node:path");
+    const { dirname, isAbsolute, join, resolve } = require("node:path");
     const [home, physicalHome, app, config, marker, userSocket, containerSocket, systemSocket] =
       process.argv.slice(-8);
     const container = join(physicalHome, "Library/Containers/com.docker.docker");
@@ -174,18 +174,44 @@ docker_desktop_probe_targets() (
     let unverified = false;
 
     function resolveSocket(path) {
-      for (let hops = 0; hops <= 40; hops++) {
-        if (path.endsWith("/")) return;
-        // Resolve the parent as a directory. Inspect the leaf without opening it.
-        const parent = fs.realpathSync.native(dirname(path) + "/.");
-        const target = join(parent, basename(path));
-        const entry = entryAt(target);
-        if (!entry?.isSymbolicLink()) return entry?.isSocket() ? target : undefined;
-        const link = fs.readlinkSync(target);
-        // Leave relative components intact until the filesystem resolves the next parent.
-        path = isAbsolute(link) ? link : parent + "/" + link;
+      try {
+        fs.lstatSync(path);
+      } catch (error) {
+        // Only the starting path can be absent. Broken chains are unverified.
+        if (error.code === "ENOENT") return;
+        throw error;
       }
-      throw new Error("Too many socket symlinks");
+
+      let hops = 0;
+      const activeLinks = new Set();
+      function walk(directory, pathname) {
+        let physical = isAbsolute(pathname) ? "/" : directory;
+        let entry;
+        // Resolve each link before applying any following parent components.
+        for (const segment of pathname.split("/")) {
+          if (entry && !entry.isDirectory()) throw new Error("Socket path component is not a directory");
+          if (segment === "" || segment === ".") continue;
+          if (segment === "..") {
+            physical = dirname(physical);
+            entry = undefined;
+            continue;
+          }
+          const candidate = join(physical, segment);
+          entry = fs.lstatSync(candidate);
+          if (!entry.isSymbolicLink()) {
+            physical = candidate;
+            continue;
+          }
+          if (activeLinks.has(candidate) || ++hops > 40) throw new Error("Socket symlink loop or hop limit exceeded");
+          activeLinks.add(candidate);
+          ({ physical, entry } = walk(physical, fs.readlinkSync(candidate)));
+          activeLinks.delete(candidate);
+        }
+        return { physical, entry };
+      }
+
+      const { physical, entry } = walk("/", path);
+      if (entry?.isSocket()) return physical;
     }
 
     function addSocket(path) {
@@ -195,8 +221,8 @@ docker_desktop_probe_targets() (
           if (target.includes("\n")) unverified = true;
           else sockets.add(target);
         }
-      } catch (error) {
-        if (!absent(error)) unverified = true;
+      } catch {
+        unverified = true;
       }
     }
 

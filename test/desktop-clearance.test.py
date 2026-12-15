@@ -57,7 +57,7 @@ class DesktopClearanceTests(unittest.TestCase):
         return subprocess.run(["sh", "-eu", "-c", r"""
             die() { printf '%s\n' "$@" >&2; exit 1; }
             id() { printf 'fixture:*:1:1::0:0:Fixture:%s:/bin/sh\n' "$HOME"; }
-            bun() { node --require "$TEST_FS" "$@"; }
+            bun() { command bun --preload "$TEST_FS" "$@"; }
             desktop_curl() {
               test "$1:$2:$3:$4:$5:$6:$7:$8:$9" = '-q:--fail:--silent:--max-time:5:--noproxy:*:--write-out:\n%{http_code}'
               shift 9
@@ -158,7 +158,6 @@ class DesktopClearanceTests(unittest.TestCase):
             ("direct Colima link", {USER_SOCKET: "../../" + COLIMA_SOCKET}, COLIMA_SOCKET, False),
             ("chained var run to Docker run to Colima",
              {SYSTEM_SOCKET: "../../" + USER_SOCKET, USER_SOCKET: "../../" + COLIMA_SOCKET}, COLIMA_SOCKET, False),
-            ("dangling link", {SYSTEM_SOCKET: "../../" + USER_SOCKET, USER_SOCKET: "missing.sock"}, None, False),
             ("regular file at the user socket path", {}, None, False),
             ("DOCKER_CONFIG is dev null", {}, None, False),
         )
@@ -180,38 +179,88 @@ class DesktopClearanceTests(unittest.TestCase):
                     self.assertFalse(os.path.lexists(home / MARKER))
                     self.assertFalse((home / "probes").exists())
 
-    def test_live_socket_behind_symlink_chain(self) -> None:
+    def socket_behind_directory_link(self, source: str) -> tuple[Path, Path]:
+        home = self.case_home(source)
+        target = home / CONTAINER / "Data/alternate.sock"
+        (target.parent / "nested/deep").mkdir(parents=True)
+        self.link(home / "a/link-dir", "../" + CONTAINER + "/Data/nested/deep")
+        route = "a/link-dir/../../alternate.sock"
+        if source == "system socket":
+            self.link(home / SYSTEM_SOCKET, "../../" + route)
+        else:
+            self.context(home / ".docker", "desktop", json.dumps({"Name": "desktop", "Endpoints": {
+                "docker": {"Host": f"unix://{home / route}"},
+            }}))
+        return home, target
+
+    def test_socket_behind_directory_link_with_parent_components(self) -> None:
         for source in ("system socket", "context socket"):
             with self.subTest(source=source):
-                home = self.case_home(source)
-                target = home / CONTAINER / "Data/alternate.sock"
-                (target.parent / "nested").mkdir(parents=True)
-                self.link(home / "route", CONTAINER + "/Data/nested")
-                self.link(home / "var/bridge", str(home / "route/../alternate.sock"))
-                if source == "system socket":
-                    self.link(home / SYSTEM_SOCKET, "../bridge")
-                else:
-                    self.link(home / "endpoint.sock", "var/bridge")
-                    self.context(home / ".docker", "desktop", json.dumps({"Name": "desktop", "Endpoints": {
-                        "docker": {"Host": f"unix://{home / 'endpoint.sock'}"},
-                    }}))
+                home, target = self.socket_behind_directory_link(source)
+                self.make_socket(target)
+                result = self.verify(home)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_clearance(home, target)
 
-                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-                    # Bind by basename to stay within the UNIX socket address length limit.
-                    cwd = Path.cwd()
-                    os.chdir(target.parent)
-                    try:
-                        listener.bind(target.name)
-                    except OSError as error:
-                        if error.errno == errno.EPERM:
-                            self.skipTest("The test runner forbids binding AF_UNIX sockets")
-                        raise
-                    finally:
-                        os.chdir(cwd)
-                    listener.listen()
-                    result = self.verify(home)
+    def test_live_socket_behind_symlink_chain(self) -> None:
+        home, target = self.socket_behind_directory_link("system socket")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            # Bind by basename to stay within the UNIX socket address length limit.
+            cwd = Path.cwd()
+            os.chdir(target.parent)
+            try:
+                listener.bind(target.name)
+            except OSError as error:
+                if error.errno == errno.EPERM:
+                    self.skipTest("The test runner forbids binding AF_UNIX sockets")
+                raise
+            finally:
+                os.chdir(cwd)
+            listener.listen()
+            result = self.verify(home)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_clearance(home, target)
+
+    def test_unresolved_socket_chains_are_unverified_even_with_confirmation(self) -> None:
+        cases = (
+            ("dangling socket", {SYSTEM_SOCKET: "../../" + USER_SOCKET, USER_SOCKET: "missing.sock"}),
+            ("dangling directory link", {SYSTEM_SOCKET: "../bridge/docker.sock", "var/bridge": "missing"}),
+            ("directory link loop", {SYSTEM_SOCKET: "../bridge/docker.sock", "var/bridge": "relay",
+                                     "var/relay": "bridge"}),
+        )
+        for name, links in cases:
+            with self.subTest(case=name):
+                home = self.case_home(name)
+                for path, target in links.items():
+                    self.link(home / path, target)
+                result = self.verify(home, confirm=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("[docker_desktop_unverified]", result.stderr)
+                self.assertFalse(os.path.lexists(home / MARKER))
+                self.assertFalse((home / "probes").exists())
+
+    def test_socket_chain_counts_directory_and_leaf_hops_together(self) -> None:
+        for total in (40, 41):
+            with self.subTest(hops=total):
+                # Exclude any TMPDIR alias from the fixture's hop count.
+                home = self.case_home(f"hops {total}").resolve()
+                target = home / CONTAINER / "Data/alternate.sock"
+                self.make_socket(target)
+                self.link(home / "bridge", CONTAINER + "/Data")
+                self.link(home / SYSTEM_SOCKET, "../../bridge/hop-1")
+                leaf_hops = total - 2
+                for hop in range(1, leaf_hops + 1):
+                    next_entry = "alternate.sock" if hop == leaf_hops else f"hop-{hop + 1}"
+                    self.link(target.parent / f"hop-{hop}", next_entry)
+                result = self.verify(home, confirm=True)
+                if total == 40:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assert_clearance(home, target)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("[docker_desktop_unverified]", result.stderr)
+                    self.assertFalse(os.path.lexists(home / MARKER))
+                    self.assertFalse((home / "probes").exists())
 
     def test_readme_trace_entries_and_context_rules(self) -> None:
         # A dangling app or container entry counts. A hashed Desktop context needs a meta.json entry.
