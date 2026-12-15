@@ -278,6 +278,15 @@ desktop_api_check() (
       }
     }
 
+    function mountOverlapsPostgres(source, postgres, platform) {
+      if (!isAbsolute(source)) return false;
+      const mount = physicalPath(source.replace(/^\/(?:host_mnt|run\/desktop\/mnt\/host)(?=\/)/, ""));
+      const prefix = (path) => (platform === "darwin" ? path.toLowerCase() : path).replace(/\/+$/, "") + "/";
+      const mountPrefix = prefix(mount);
+      const postgresPrefix = prefix(postgres);
+      return mountPrefix.startsWith(postgresPrefix) || postgresPrefix.startsWith(mountPrefix);
+    }
+
     try {
       const response = readFileSync(0, "utf8");
       if (!response.endsWith("\n200")) process.exit(2);
@@ -291,8 +300,7 @@ desktop_api_check() (
         projects.has(container.Labels?.["com.docker.compose.project"]) ||
         /(?:^|\/)datacore-local-(?:runtime|coordinator|gateway)(?=[:@]|$)/.test(container.Image) ||
         (postgres && container.Mounts?.some(({ Source }) =>
-          typeof Source === "string" &&
-          physicalPath(Source.replace(/^\/(?:host_mnt|run\/desktop\/mnt\/host)(?=\/)/, "")) === postgres)));
+          typeof Source === "string" && mountOverlapsPostgres(Source, postgres, process.platform))));
       process.exit(conflict ? 10 : 0);
     } catch {
       process.exit(2);

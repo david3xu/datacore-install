@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -143,18 +144,30 @@ class DesktopClearanceTests(unittest.TestCase):
                 self.context(home, alias)
             elif kind == "desktop-trace":
                 (home / "Applications/Docker.app").mkdir(parents=True)
-            elif kind == "other-project-postgres-mount":
+            elif kind in (
+                "other-project-postgres-mount", "postgres-ancestor-mount", "postgres-descendant-mount",
+                "postgres-prefix-sibling-mount", "postgres-different-case-mount",
+            ):
                 bundle = home / "install/current"
                 postgres = home / "physical data/postgres"
                 (postgres / "nested").mkdir(parents=True)
+                sibling = postgres.with_name("postgres2")
+                sibling.mkdir()
                 (bundle / "saved data").symlink_to(postgres.parent)
                 (home / "alias").symlink_to(postgres / "nested")
                 (bundle / ".env").write_text('DATACORE_HOME="saved data"\n')
+                source = {
+                    "other-project-postgres-mount": f"{home}/alias/..",
+                    "postgres-ancestor-mount": f"{home}/alias/../..",
+                    "postgres-descendant-mount": home / "alias",
+                    "postgres-prefix-sibling-mount": sibling,
+                    # Keep the source spelling even where realpath canonicalizes case for existing entries.
+                    "postgres-different-case-mount": postgres.parent.resolve() / "POSTGRES/daemon-only",
+                }[kind]
                 self.daemon(home / USER_SOCKET, "clean", containers=[{
                     "Id": "foreign-container", "Image": "postgres:16", "State": "exited",
                     "Labels": {PROJECT_LABEL: "other-project"},
-                    "Mounts": [{"Type": "bind", "Source": f"/run/desktop/mnt/host{home}/alias/..",
-                                "Destination": "/custom-database"}],
+                    "Mounts": [{"Type": "bind", "Source": f"/run/desktop/mnt/host{source}", "Destination": "/data"}],
                 }])
             elif kind == "legacy-desktop-socket":
                 self.daemon(home / CONTAINER / "Data/docker.sock", "active")
@@ -189,7 +202,10 @@ class DesktopClearanceTests(unittest.TestCase):
                     self.entry(home / MARKER)
                 config = home / "docker config" if "home-context-with-docker-config" in case["entries"] else None
                 result = self.verify(home, config=config)
-                self.assert_outcome(result, case["expected"])
+                expected = case["expected"]
+                if sys.platform == "linux":
+                    expected = case.get("expectedLinux", expected)
+                self.assert_outcome(result, expected)
                 probes = home / "probes"
                 calls = probes.read_text().splitlines() if probes.exists() else []
                 self.assertEqual(len(calls), 2 * case["probes"])

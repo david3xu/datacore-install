@@ -207,9 +207,12 @@ inode. If the Colima socket is missing, the check reports `[colima_unavailable]`
     project, `datacore-local`, or the bundle's legacy project if set.
   - Its image is `datacore-local-runtime`, `datacore-local-coordinator`, or
     `datacore-local-gateway`, including repository prefixes, tags, and digests.
-  - A mount source resolves to the same path as `DATACORE_HOME/postgres`,
-    regardless of the mount destination. Strip a leading `/host_mnt` or
-    `/run/desktop/mnt/host` from the source before resolving links.
+  - A mount source overlaps `DATACORE_HOME/postgres` after resolving both
+    paths, regardless of the mount destination. Strip a leading `/host_mnt`
+    or `/run/desktop/mnt/host` from the source before resolving links.
+    Equal paths, ancestors, and descendants overlap on path-component
+    boundaries. Compare paths case-insensitively on macOS and case-sensitively
+    on Linux.
 
   A refused connection means the daemon is stopped. An HTTP 200 response
   with no matching containers clears that daemon.
