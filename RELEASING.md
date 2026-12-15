@@ -12,6 +12,23 @@ them until its published assets actually carry them.
 - A helper-only fix still requires cutting a bundle with the same number.
 - 0.1.84–0.1.87 were skipped when the streams were aligned at 0.1.88.
 
+## Releases with database migrations
+
+Ship the database-aware installer with 0.1.97. Runtime 0.1.96 enforces the migration ledger, so it
+cannot start on a database that has committed migrations 007 (run alarms) and 008 (bridge readiness).
+When changing the bundle updater or its Compose commands, verify the installer still prevents the
+bundle's internal rollback from restarting the previous stack before the database restore. The
+stubbed install-flow suite covers the restore order and the failure path.
+
+Use this text in the Datacore 0.1.97 release notes.
+
+> Local Edition updates now save a pre-update backup of the database and Coordinator configuration.
+> If startup fails, the installer restores that backup before restarting and verifying the previous
+> release. This lets Runtime 0.1.96 start again even if 0.1.97 committed migrations 007 and 008. If
+> the restore fails, the stack stays stopped and the installer prints the backup path and a manual
+> restore command. The installer keeps the last three pre-update backups and skips the backup on a
+> fresh install with no PostgreSQL data directory.
+
 ## Why it is a script
 
 `v0.1.79` was assembled by hand and shipped 7 of the 9 files it needed. `lib/project.sh` and

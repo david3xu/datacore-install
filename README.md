@@ -78,6 +78,23 @@ the install you updated and run its retry command.
 The command uses the current bundle's generated snippet and reports the
 result from the helper's exit code. Restart Claude Desktop after the merge succeeds.
 
+## Update and rollback
+
+Starting with the 0.1.97 installer, `datacore update` checks for free disk space and saves a
+pre-update backup before starting a new version. The backup uses the existing `datacore backup`
+mechanism, which briefly stops services and saves the database, other local data, and the
+Coordinator configuration included by the installed bundle. A fresh install skips this step
+when its PostgreSQL data directory is absent, and the installer reports the skip. The installer
+keeps the three most recent pre-update backups under `<install-root>/backups/` and preserves
+the archive used by the current update.
+
+If the new stack fails during startup, the installer stops it, restores the pre-update archive,
+then starts the previous version and checks readiness. A rollback returns the database to the
+snapshot taken before the update. If the restore fails, `[rollback_restore_failed]` gives the
+archive path and a manual restore command. The stack stays stopped, and subsequent installer
+runs report the pending recovery until the manual restore succeeds. After recovery, `datacore
+start` starts the previous version.
+
 ## What you need first
 
 **Docker.** That is the only prerequisite. If you have [colima](https://github.com/abiosoft/colima)
@@ -381,7 +398,7 @@ act on the right stack.
 | `datacore worker add <name>` | enable a worker CLI, family, or one exact model |
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
-| `datacore update` | fetch the latest release and upgrade in place, with automatic rollback on startup failure |
+| `datacore update` | fetch the latest release and upgrade in place with [automatic rollback](#update-and-rollback) on startup failure |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 
 ## Giving Datacore model access
