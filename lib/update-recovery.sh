@@ -20,6 +20,10 @@ update_bundle_data_home() {
 }
 
 sync_recovery_path() {
+  # Runtime discovery can fail before Linux can fetch its private Bun copy.
+  case "${UPDATE_PHASE:-}" in
+    runtime-pending|preparing) if ! command -v bun >/dev/null 2>&1; then sync; return; fi ;;
+  esac
   DATACORE_SYNC_PATH="$1" DATACORE_SYNC_RECURSIVE="${2:-}" bun -e '
     const fs = require("node:fs");
     const { join } = require("node:path");
@@ -66,20 +70,29 @@ read_update_state() {
     IFS= read -r UPDATE_DOCKER_RUNTIME
   } < "$UPDATE_STATE" || return 1
   case "$UPDATE_PHASE" in
-    preparing|backup-taken|candidate-launching|candidate-ready|restoring|previous-starting|previous-unhealthy|previous-restored) ;;
+    runtime-pending|preparing|backup-taken|candidate-launching|candidate-ready|restoring|previous-starting|previous-unhealthy|previous-restored) ;;
     *) return 1 ;;
   esac
-  case "$UPDATE_DOCKER_RUNTIME" in Colima|'Docker Desktop'|'Docker Engine') ;; *) return 1 ;; esac
   case "$DATA_HOME" in /?*) ;; *) return 1 ;; esac
-  [ -n "$PREVIOUS_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ -n "$COMPOSE_PROJECT" ] &&
-    [ -n "$UPDATE_DOCKER_CONTEXT" ] && [ -n "$UPDATE_DOCKER_ENDPOINT" ] && [ -n "$UPDATE_DOCKER_ID" ]
+  [ -n "$PREVIOUS_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ -n "$COMPOSE_PROJECT" ] || return 1
+  if [ "$UPDATE_PHASE" = runtime-pending ]; then
+    [ -z "$UPDATE_DOCKER_ID$UPDATE_DOCKER_CONTEXT$UPDATE_DOCKER_ENDPOINT$UPDATE_DOCKER_RUNTIME$PRE_UPDATE_BACKUP$BACKUP_DIGEST" ]
+    return
+  fi
+  case "$UPDATE_DOCKER_RUNTIME" in Colima|'Docker Desktop'|'Docker Engine') ;; *) return 1 ;; esac
+  [ -n "$UPDATE_DOCKER_CONTEXT" ] && [ -n "$UPDATE_DOCKER_ENDPOINT" ] && [ -n "$UPDATE_DOCKER_ID" ]
+}
+
+invalid_update_state() {
+  die "[rollback_state_invalid] Could not use the recovery state at $UPDATE_STATE." \
+    "Keep the recovery marker and the pre-update archive. Leave the Datacore stack stopped." \
+    "Open an issue in this repository and include the recovery marker path: $UPDATE_STATE"
 }
 
 require_update_state() {
-  read_update_state || die "[rollback_state_invalid] Could not use the recovery state at $UPDATE_STATE." \
-    "The marker must include the original Docker daemon identity. Keep the marker and backup for inspection."
+  read_update_state || invalid_update_state
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
-  bind_update_runtime
+  if [ "$UPDATE_PHASE" != runtime-pending ]; then bind_update_runtime; fi
 }
 
 update_docker_endpoint() {
@@ -90,33 +103,37 @@ update_docker_endpoint() {
   fi
 }
 
-record_update_runtime() {
-  UPDATE_DOCKER_CONTEXT=$(docker context show 2>/dev/null) && [ -n "$UPDATE_DOCKER_CONTEXT" ] &&
-    UPDATE_DOCKER_ENDPOINT=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ -n "$UPDATE_DOCKER_ENDPOINT" ] &&
-    _daemon_info=$(docker info --format '{{.ID}}|{{.OperatingSystem}}' 2>/dev/null) &&
-    [ -n "${_daemon_info%%|*}" ] ||
-    die "[update_runtime_unavailable] Could not identify the Docker daemon for this update." \
-      "Start the Docker runtime for this install and retry with: datacore update"
-  UPDATE_DOCKER_ID=${_daemon_info%%|*}
-  case "$UPDATE_DOCKER_CONTEXT:$UPDATE_DOCKER_ENDPOINT:${_daemon_info#*|}" in
-    colima:*|colima-*:*) UPDATE_DOCKER_RUNTIME=Colima ;;
-    *:*/.colima/*|*:*:Colima*) UPDATE_DOCKER_RUNTIME=Colima ;;
-    desktop-linux:*|*:*/.docker/desktop/*|*:*:'Docker Desktop'*) UPDATE_DOCKER_RUNTIME='Docker Desktop' ;;
-    *) UPDATE_DOCKER_RUNTIME='Docker Engine' ;;
+update_docker_runtime() {
+  case "$1:$2:$3" in
+    colima:*|colima-*:*) printf '%s\n' Colima ;;
+    *:*/.colima/*|*:*:Colima*) printf '%s\n' Colima ;;
+    desktop-linux:*|*:*/.docker/desktop/*|*:*:'Docker Desktop'*) printf '%s\n' 'Docker Desktop' ;;
+    *) printf '%s\n' 'Docker Engine' ;;
   esac
-  bind_update_runtime
+}
+
+export_update_docker_context() {
+  unset DOCKER_HOST DOCKER_CONTEXT
+  if [ "$1" = default ]; then
+    DOCKER_HOST=$2; export DOCKER_HOST
+  else
+    DOCKER_CONTEXT=$1; export DOCKER_CONTEXT
+  fi
 }
 
 bind_update_runtime() {
   # Pin the default context's effective socket, or keep the named context for
   # its TLS settings. The active context in Docker's config may have changed.
-  unset DOCKER_HOST DOCKER_CONTEXT
-  if [ "$UPDATE_DOCKER_CONTEXT" = default ]; then
-    DOCKER_HOST=$UPDATE_DOCKER_ENDPOINT; export DOCKER_HOST
-  else
-    DOCKER_CONTEXT=$UPDATE_DOCKER_CONTEXT; export DOCKER_CONTEXT
-  fi
+  export_update_docker_context "$UPDATE_DOCKER_CONTEXT" "$UPDATE_DOCKER_ENDPOINT"
   require_update_runtime
+}
+
+update_runtime_start_hint() {
+  case "$1" in
+    Colima) printf '%s\n' "Start Colima for the original profile with 'colima start' (use --profile for a named profile)." ;;
+    'Docker Desktop') printf '%s\n' "Start Docker Desktop." ;;
+    *) printf '%s\n' "Start Docker Engine on the original host." ;;
+  esac
 }
 
 require_update_runtime() {
@@ -124,13 +141,12 @@ require_update_runtime() {
     _daemon_id=$(docker info --format '{{.ID}}' 2>/dev/null) && [ "$_daemon_id" = "$UPDATE_DOCKER_ID" ]; then
     return 0
   fi
-  case "$UPDATE_DOCKER_RUNTIME" in
-    Colima) _runtime_hint="Start Colima for the recorded profile with 'colima start' (use --profile for a named profile)." ;;
-    'Docker Desktop') _runtime_hint="Start Docker Desktop." ;;
-    *) _runtime_hint="Start Docker Engine on the recorded host." ;;
+  case "${UPDATE_PHASE:-}" in
+    preparing) _runtime_retry='datacore update' ;;
+    *) _runtime_retry="datacore recover${RECOVERY_OPTION:+ $RECOVERY_OPTION}" ;;
   esac
   die "[update_runtime_unavailable] The recorded $UPDATE_DOCKER_RUNTIME daemon for Docker context '$UPDATE_DOCKER_CONTEXT' is unavailable." \
-    "$_runtime_hint Restore the recorded endpoint if it changed, then retry."
+    "$(update_runtime_start_hint "$UPDATE_DOCKER_RUNTIME") Restore the recorded endpoint if it changed, then run: $_runtime_retry"
 }
 
 candidate_promotion_complete() {
@@ -140,9 +156,13 @@ candidate_promotion_complete() {
 }
 
 recovery_failed() {
+  _recovery_retry="Retry with: datacore recover${RECOVERY_OPTION:+ $RECOVERY_OPTION}"
+  if [ "${UPDATE_PHASE:-}" = preparing ]; then
+    _recovery_retry="Fix the reported problem, then run: datacore update"
+  fi
   die "[$1] $2" \
     "Pre-update backup: ${PRE_UPDATE_BACKUP:-not yet recorded}" \
-    "Full output: $RECOVERY_LOG" "Retry with: datacore recover${RECOVERY_OPTION:+ $RECOVERY_OPTION}"
+    "Full output: $RECOVERY_LOG" "$_recovery_retry"
 }
 
 stop_update_stack() (
@@ -313,9 +333,16 @@ start_restored_version() {
 }
 
 resume_update() {
-  require_update_state
   case "$UPDATE_PHASE" in
-    preparing|backup-taken|previous-starting|previous-unhealthy)
+    runtime-pending)
+      die "[update_runtime_unavailable] The previous stack's Docker daemon still needs to be identified." \
+        "Start the original Docker runtime for Compose project '$COMPOSE_PROJECT' and select its Docker context, then run: datacore update"
+      ;;
+    preparing)
+      die "[update_backup_failed] The pre-update backup and shutdown have not been verified." \
+        "Confirm PostgreSQL shut down cleanly and check the reported backup error. Then run: datacore update"
+      ;;
+    backup-taken|previous-starting|previous-unhealthy)
       [ -z "${RECOVERY_OPTION:-}" ] ||
         die "[update_restore_not_needed] The candidate never launched. Run datacore recover or datacore update."
       if [ "$UPDATE_PHASE" = previous-unhealthy ] && [ "${1:-}" = update ]; then
@@ -433,6 +460,8 @@ recover_main() {
     printf 'No update recovery is pending.\n'
     return
   fi
+  require_update_state
+  case "$UPDATE_PHASE" in runtime-pending|preparing) resume_update ;; esac
   . "$BIN_DIR/lib/update-startup.sh"
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   resume_update

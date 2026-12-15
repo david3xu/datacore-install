@@ -9,6 +9,9 @@ them until its published assets actually carry them.
 ## Versioning
 
 - Installer vX.Y.Z ships bundle X.Y.Z, and `make-release.sh` enforces it.
+- In the release-cut PR, the release manager updates `PINNED_RELEASE` and the README's tagged
+  install URLs, then stages the matching bundle and installer assets. For this cut, update them
+  together to v0.1.97.
 - A helper-only fix still requires cutting a bundle with the same number.
 - 0.1.84–0.1.87 were skipped when the streams were aligned at 0.1.88.
 
@@ -25,12 +28,15 @@ Use this text in the Datacore 0.1.97 release notes.
 
 > Local Edition updates and same-version reinstalls now snapshot the database and Coordinator
 > configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
-> with no data skips the snapshot. An early failure lets the previous release run with its
-> existing data. Once the candidate may have started, a failed update stops the stack and prints
-> the backup path. Retry with `datacore update` to keep the existing database. If the previous
-> bundle has a compatible restore helper, the installer also offers `datacore recover --restore-backup`
-> to go back to the snapshot. The restore preserves the destination dispatch state, keeps the
-> archive, and lifts the start hold once the previous version passes readiness. The command
+> with no data skips the snapshot. The installer verifies which Docker daemon owns the previous
+> stack before stopping it. If the installer cannot verify ownership, shutdown, or the backup,
+> it holds starts and prints how to retry. After a verified backup, an early failure can restart
+> the previous release with its existing data. Once the candidate may have started, a failed
+> update stops the stack and prints the backup path. Retry with `datacore update` to keep the
+> existing database. If the previous bundle has a compatible restore helper, the installer also
+> offers `datacore recover --restore-backup` to go back to the snapshot. The restore preserves the
+> destination dispatch state, keeps the archive, and lifts the start hold once the previous
+> version passes readiness. The command
 > wrapper and macOS login agent block starts while recovery is pending. The installer retains
 > the three most recent pre-update archives.
 

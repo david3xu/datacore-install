@@ -275,7 +275,13 @@ cleanup_install() {
   _exit_status=$?
   trap - EXIT
   if [ "$_exit_status" -ne 0 ] && [ "$UPDATE_ACTIVE" = 1 ] && update_pending; then
-    (resume_update) || true
+    (
+      read_update_state || invalid_update_state
+      # No restart is safe before shutdown and the snapshot are verified.
+      case "$UPDATE_PHASE" in runtime-pending|preparing) exit 0 ;; esac
+      bind_update_runtime
+      resume_update
+    ) || true
   fi
   if [ -n "$CLI_STAGE" ]; then rm -rf "$CLI_STAGE"; fi
   if [ "$INSTALL_TMP_CREATED" = 1 ]; then rm -rf "$TMP"; fi
@@ -300,7 +306,7 @@ check_recovery_pending() {
   fi
 }
 
-stage_bundle() {
+resolve_previous_bundle() {
   # Resolve the prior bundle under the installer lock, before extracting or moving current.
   _prior="$INSTALL_ROOT/current"
   if [ -e "$_prior" ] && [ ! -L "$_prior" ]; then
@@ -310,6 +316,9 @@ stage_bundle() {
     IFS= read -r _prior < "$DATA_HOME/.last-good-bundle" || true
   fi
   if [ -z "$PREVIOUS_DIR" ] && [ -f "$_prior/.env" ]; then PREVIOUS_DIR=$(cd "$_prior" && pwd -P); fi
+}
+
+stage_bundle() {
   mkdir -p "$INSTALL_ROOT/versions"
   # Reinstalling or returning to a previously staged version must preserve the prior bundle.
   _stage=$(mktemp -d "$INSTALL_ROOT/versions/.stage-XXXXXXXX")
@@ -340,6 +349,7 @@ prepare_pending_update() {
     die "[rollback_state_invalid] The installed recovery helper cannot verify the original Docker daemon." \
       "Keep the recovery marker and backup for inspection."
   require_update_state
+  case "$UPDATE_PHASE" in runtime-pending|preparing) return 0 ;; esac
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   case "$UPDATE_PHASE" in
     candidate-launching)
@@ -375,6 +385,103 @@ require_fix_forward_version() {
       }
     }' ||
     die "[update_requires_fix_forward] Use a release at least as new as ${UPDATE_RETRY_FLOOR##*/}."
+}
+
+probe_update_daemon() (
+  export_update_docker_context "$1" "$2"
+  _probe_info=$(docker info --format '{{.ID}}|{{.OperatingSystem}}' 2>/dev/null) &&
+    [ -n "${_probe_info%%|*}" ] || exit 1
+  _probe_containers=$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>/dev/null) || exit 1
+  if [ -n "$_probe_containers" ]; then printf '%s\n' "$_probe_info"; fi
+)
+
+find_previous_runtime() {
+  _selected_context=$(docker context show 2>/dev/null) && [ -n "$_selected_context" ] || return 1
+  _selected_endpoint=$(update_docker_endpoint "$_selected_context") && [ -n "$_selected_endpoint" ] || return 1
+  # An empty list from a different daemon cannot establish that the old stack stopped.
+  # If the selected daemon is unreachable, ask the user to bring it back before probing others.
+  _owner_info=$(probe_update_daemon "$_selected_context" "$_selected_endpoint") || return 1
+  _owner_context=$_selected_context
+  _owner_endpoint=$_selected_endpoint
+  _contexts=$(docker context ls --format '{{.Name}}' 2>/dev/null) || return 1
+  while IFS= read -r _context; do
+    [ -n "$_context" ] && [ "$_context" != "$_selected_context" ] || continue
+    _endpoint=$(DOCKER_HOST= update_docker_endpoint "$_context") && [ -n "$_endpoint" ] || continue
+    _info=$(probe_update_daemon "$_context" "$_endpoint") && [ -n "$_info" ] || continue
+    # Multiple contexts can point to a single daemon.
+    if [ -n "$_owner_info" ] && [ "${_owner_info%%|*}" != "${_info%%|*}" ]; then
+      _owner_problem="Compose project '$COMPOSE_PROJECT' has containers on more than one Docker daemon. Identify which daemon owns this install and open an issue in this repository with the recovery marker path: $UPDATE_STATE"
+      return 1
+    fi
+    if [ -z "$_owner_info" ]; then
+      _owner_info=$_info
+      _owner_context=$_context
+      _owner_endpoint=$_endpoint
+    fi
+  done <<CONTEXTS
+$_contexts
+CONTEXTS
+  [ -n "$_owner_info" ] || return 1
+  UPDATE_DOCKER_CONTEXT=$_owner_context
+  UPDATE_DOCKER_ENDPOINT=$_owner_endpoint
+  UPDATE_DOCKER_ID=${_owner_info%%|*}
+  UPDATE_DOCKER_RUNTIME=$(update_docker_runtime "$_owner_context" "$_owner_endpoint" "${_owner_info#*|}")
+}
+
+prepare_previous_runtime() {
+  if [ -n "${UPDATE_DOCKER_ID:-}" ]; then
+    require_update_runtime
+    if [ -z "$UPDATE_RETRY_FLOOR" ]; then
+      begin_update_preparation
+    fi
+    return
+  fi
+  DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
+    die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME. Repair $PREVIOUS_DIR/.env, then run: datacore update"
+  _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
+  _old_project=${_old_project:-datacore-local}
+  if [ -n "${DATACORE_COMPOSE_PROJECT:-}" ] && [ "$COMPOSE_PROJECT" != "$_old_project" ]; then
+    die "[update_backup_failed] The previous stack uses Compose project $_old_project." \
+      "Use that project when updating this install so its writers can be stopped."
+  fi
+  COMPOSE_PROJECT=$_old_project
+  DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
+
+  _owner_problem=''
+  _selected_context=''
+  _selected_endpoint=''
+  if ! find_previous_runtime; then
+    UPDATE_PHASE=runtime-pending
+    UPDATE_DOCKER_CONTEXT='' UPDATE_DOCKER_ENDPOINT='' UPDATE_DOCKER_ID='' UPDATE_DOCKER_RUNTIME=''
+    write_update_phase "$UPDATE_PHASE" ||
+      die "[rollback_state_failed] Could not record the runtime hold at $UPDATE_STATE. Repair access to the marker path, then run: datacore update"
+    suspend_update_login_agent ||
+      warn "Could not disarm the macOS login agent. Disable the Datacore login agent before starting its Docker runtime."
+    case "$_selected_context:$_selected_endpoint" in
+      desktop-linux:*|*:*/.docker/desktop/*) _start_hint="Start Docker Desktop if it hosted this install." ;;
+      colima:*|colima-*:*) _start_hint="Start Colima if it hosted this install." ;;
+      *) _start_hint="Start the Docker runtime that hosted this install." ;;
+    esac
+    die "[update_runtime_unavailable] Could not verify the Docker daemon for the previous Compose project '$COMPOSE_PROJECT'." \
+      "Datacore startup is on hold at $UPDATE_STATE." \
+      "${_owner_problem:-$_start_hint Select its original Docker context, then run: datacore update}"
+  fi
+  # The original daemon can disappear during preflight too. Persist the hold
+  # before binding the daemon again or using it for any further work.
+  mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME. Repair access, then run: datacore update"
+  DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) ||
+    die "[update_backup_failed] Could not resolve the data directory. Repair DATACORE_HOME in $PREVIOUS_DIR/.env, then run: datacore update"
+  begin_update_preparation
+  bind_update_runtime
+  report_container_host
+}
+
+begin_update_preparation() {
+  RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
+  UPDATE_PHASE=preparing
+  write_update_phase "$UPDATE_PHASE" || recovery_failed rollback_state_failed "Could not record update preparation."
+  suspend_update_login_agent ||
+    recovery_failed update_login_agent_failed "Could not disarm the macOS login agent. Disable the Datacore login agent."
 }
 
 snapshot_command() {
@@ -422,19 +529,6 @@ backup_before_update() {
     info "Retrying with existing data. Pre-update backup: $PRE_UPDATE_BACKUP"
     return 0
   fi
-  if [ -n "$PREVIOUS_DIR" ]; then
-    # The update inherits the prior bundle's data home, including a custom data path.
-    DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
-      die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME."
-    _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
-    _old_project=${_old_project:-datacore-local}
-    if [ -n "${DATACORE_COMPOSE_PROJECT:-}" ] && [ "$COMPOSE_PROJECT" != "$_old_project" ]; then
-      die "[update_backup_failed] The previous stack uses Compose project $_old_project." \
-        "Use that project when updating this install so its writers can be stopped."
-    fi
-    COMPOSE_PROJECT="$_old_project"
-    DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
-  fi
   if [ -z "$PREVIOUS_DIR" ]; then
     if [ -d "$DATA_HOME" ]; then
       _data_entry=$(find "$DATA_HOME/" -mindepth 1 -maxdepth 1 -print -quit) ||
@@ -450,10 +544,9 @@ backup_before_update() {
     return 0
   fi
 
-  if [ -n "${UPDATE_DOCKER_ID:-}" ]; then require_update_runtime; else record_update_runtime; fi
+  require_update_runtime
   _backup_root="$INSTALL_ROOT/backups"
-  mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME."
-  DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) || die "[update_backup_failed] Could not resolve the data directory."
+  restore_destination_matches || die "[update_backup_failed] The previous bundle's data path changed. Restore DATACORE_HOME in $PREVIOUS_DIR/.env to $DATA_HOME, then run: datacore update"
   _physical_root=$(cd -P "$INSTALL_ROOT" && pwd -P)
   case "$_physical_root/" in
     "$DATA_HOME/"*)
@@ -484,17 +577,12 @@ backup_before_update() {
     "[update_backup_insufficient_space] Not enough disk space for the pre-update backup at $_backup_root." \
     "Need at least $_needed_kib KiB, have $_free_kib KiB. Free space and rerun the update."
 
-  RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   UPDATE_ACTIVE=1
-  write_update_phase preparing || recovery_failed rollback_state_failed "Could not record update preparation."
-  # The marker also lets recover repair an interruption during agent suspension.
-  suspend_update_login_agent ||
-    recovery_failed update_login_agent_failed "Could not disarm the macOS login agent."
   require_update_runtime
   stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1 ||
-    recovery_failed update_backup_failed "Could not stop the previous stack for the pre-update backup."
+    { require_update_runtime; recovery_failed update_backup_failed "Could not stop the previous stack. Stop Compose project '$COMPOSE_PROJECT' on the recorded Docker daemon."; }
   list_running_update_containers && [ -z "$_running" ] ||
-    recovery_failed update_backup_failed "Could not confirm that the previous stack stopped for the pre-update backup."
+    recovery_failed update_backup_failed "Could not confirm shutdown. Verify that all containers in Compose project '$COMPOSE_PROJECT' are stopped on the recorded Docker daemon."
   _has_database=0
   if [ -e "$DATA_HOME/postgres" ] || [ -L "$DATA_HOME/postgres" ]; then
     _has_database=1
@@ -502,9 +590,10 @@ backup_before_update() {
       [ ! -L "$DATA_HOME/coordinator" ] && [ ! -L "$DATA_HOME/coordinator/executors.json" ] &&
       [ -f "$DATA_HOME/coordinator/executors.json" ] && [ -s "$DATA_HOME/coordinator/executors.json" ] ||
       recovery_failed update_backup_failed "PostgreSQL and its Coordinator configuration must be local to the data directory."
-    _unsafe_pg=$(snapshot_command find "$DATA_HOME/postgres" \( -type l -o -name postmaster.pid \) -print) &&
-      [ -z "$_unsafe_pg" ] ||
-      recovery_failed update_backup_failed "Could not confirm stopped, local PostgreSQL data. Check for links or a postmaster.pid."
+    _unsafe_pg=$(snapshot_command find "$DATA_HOME/postgres" \( -type l -o -name postmaster.pid \) -print) ||
+      recovery_failed update_backup_failed "Could not inspect PostgreSQL data at $DATA_HOME/postgres."
+    [ -z "$_unsafe_pg" ] || recovery_failed update_backup_failed \
+      "Could not confirm stopped, local PostgreSQL data at $DATA_HOME/postgres. Stop any PostgreSQL writer cleanly, verify postmaster.pid is gone, and check for symlinks."
   fi
 
   _backup_dir=$(mktemp -d "$_backup_root/pre-update-XXXXXXXX") ||
@@ -524,11 +613,14 @@ backup_before_update() {
     PRE_UPDATE_BACKUP=''
     recovery_failed update_backup_failed "Could not back up $DATA_HOME before the update. The candidate never launched."
   fi
+  list_running_update_containers && [ -z "$_running" ] ||
+    recovery_failed update_backup_failed "Could not confirm the previous stack stayed stopped during backup. Verify shutdown on the recorded Docker daemon."
   BACKUP_DIGEST=$(sha256_of "$PRE_UPDATE_BACKUP") &&
     [ -n "$BACKUP_DIGEST" ] && sync_recovery_path "$PRE_UPDATE_BACKUP" &&
     sync_recovery_path "$_backup_dir" && sync_recovery_path "$_backup_root" &&
     write_update_phase backup-taken ||
     recovery_failed rollback_state_failed "Could not record the verified backup. The candidate never launched."
+  UPDATE_PHASE=backup-taken
   ok "Saved pre-update backup at $PRE_UPDATE_BACKUP"
   prune_pre_update_backups "$_backup_root"
 }
@@ -1459,7 +1551,7 @@ install_command() {
   chmod +x "$CLI_STAGE/datacore"
   if [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
     [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
-      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v bind_update_runtime >/dev/null 2>&1 ) &&
+      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v export_update_docker_context >/dev/null 2>&1 ) &&
       DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
         grep -qF '[--restore-backup]' ||
       die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
@@ -1631,10 +1723,14 @@ main() {
   if [ -z "$INSTALL_LOCK" ]; then
     lock_install
     check_recovery_pending
-    step "Preparing the runtime";   ensure_container_runtime
   fi
+  resolve_previous_bundle
   require_fix_forward_version
-  ensure_bun
+  if [ -z "$PREVIOUS_DIR" ]; then
+    backup_before_update
+    step "Preparing the runtime";   ensure_container_runtime
+    ensure_bun
+  fi
   step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
   step "Installing the command";     install_command
@@ -1646,8 +1742,11 @@ main() {
     RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
     [ -f "$RECOVERY_LIB" ] || die "[update_recovery_unavailable] The recovery helper is missing."
     . "$RECOVERY_LIB"
-    command -v bind_update_runtime >/dev/null 2>&1 ||
+    command -v export_update_docker_context >/dev/null 2>&1 ||
       die "[update_recovery_unavailable] This release ships an incompatible recovery helper."
+    step "Checking the previous stack's runtime"
+    prepare_previous_runtime
+    ensure_bun
     _startup_support=$(mktemp "$BIN_DIR/lib/.update-startup.XXXXXXXX")
     startup_gate_functions > "$_startup_support" &&
       mv -f "$_startup_support" "$BIN_DIR/lib/update-startup.sh" ||
@@ -1656,8 +1755,8 @@ main() {
       sync_recovery_path "$BUNDLE_DIR" recursive &&
       sync_recovery_path "$(dirname "$BUNDLE_DIR")" ||
       die "Could not sync the staged bundle and recovery command."
+    backup_before_update
   fi
-  backup_before_update
   step "Configuring";                prepare_env
   if [ "${DATACORE_SKIP_START:-0}" = 1 ]; then
     point_current_at "$BUNDLE_DIR"

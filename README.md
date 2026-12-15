@@ -86,9 +86,12 @@ candidate takes over. Same-version reinstalls use the same backup path. A fresh 
 no data skips the backup. The installer keeps the three most recent pre-update archives under
 `<install-root>/backups/`, including the archive in use.
 
-If the update fails before the candidate launches, the previous version continues running or
-restarts automatically with its existing data. After a crash, `datacore recover` uses the recorded
-phase to restart the previous version, finish a committed update, or stop an uncommitted candidate.
+An update first identifies the Docker daemon that owns the previous stack. If the installer
+cannot verify the daemon, shutdown, or the backup, it holds starts and reports what to fix before
+running `datacore update` again. After a verified backup, a failure before the candidate launches
+can restart the previous version with its existing data. After a crash, `datacore recover` uses
+the recorded phase to restart the previous version, finish a committed update, or stop an
+uncommitted candidate.
 The installer considers an update committed once readiness passes, the bundle promotes `current`,
 and it records the candidate as the last good version.
 
