@@ -106,7 +106,11 @@ activate_update_runtime() {
     [ -f "$COLIMA_LIB" ] || die "[update_recovery_unavailable] The Colima helper is missing. Re-run the installer to restore it."
     . "$COLIMA_LIB"
     prepare_colima_update_targets
-    ensure_colima_runtime "$COMPOSE_PROJECT"
+    case "${UPDATE_PHASE:-}" in
+      candidate-launching|candidate-ready|restoring) ;;
+      *) require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1 ;;
+    esac
+    ensure_colima_runtime
   elif [ "$UPDATE_PHASE" != runtime-pending ]; then
     # Pin the native Docker endpoint during recovery even if the active context changed.
     unset DOCKER_HOST DOCKER_CONTEXT
@@ -135,7 +139,7 @@ update_docker_endpoint() {
 
 require_update_runtime() {
   if [ "$PLATFORM_OS" = macos ]; then
-    require_colima_runtime "$COMPOSE_PROJECT"
+    require_colima_runtime
     return
   fi
   if _endpoint=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ "$_endpoint" = "$UPDATE_DOCKER_ENDPOINT" ] &&
@@ -148,6 +152,11 @@ require_update_runtime() {
   esac
   die "[update_runtime_unavailable] The recorded Docker Engine for context '$UPDATE_DOCKER_CONTEXT' is unavailable." \
     "Start Docker Engine, restore the recorded endpoint if it changed, then run: $_runtime_retry"
+}
+
+require_update_launch_runtime() {
+  if [ "$PLATFORM_OS" = macos ]; then require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1; fi
+  require_update_runtime
 }
 
 candidate_promotion_complete() {
@@ -259,7 +268,7 @@ restore_previous_backup() {
       "Restoring this backup requires a newer installer or bundle with a compatible restore helper." \
       "Full output: $RECOVERY_LOG"
   fi
-  require_update_runtime
+  require_update_launch_runtime
   if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$PREVIOUS_DIR"; fi
   write_update_phase restoring ||
     recovery_failed rollback_state_failed "Could not record the requested restore."
@@ -290,7 +299,7 @@ try_start_previous_version() {
     [ -f "$_image" ] || continue
     docker load -i "$_image" >> "$RECOVERY_LOG" 2>&1 || return 1
   done
-  require_update_runtime
+  require_update_launch_runtime
   if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$PREVIOUS_DIR"; fi
   _previous_problem="The previous version could not start."
   (

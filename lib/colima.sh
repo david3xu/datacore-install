@@ -1,10 +1,19 @@
 #!/bin/sh
 # Select the default Colima profile and check for a competing macOS stack.
 
-select_colima_context() {
-  unset DOCKER_HOST
-  DOCKER_CONTEXT=colima
-  export DOCKER_CONTEXT
+select_colima_target() {
+  # Darwin's id -P returns the invoking user's password database record.
+  _colima_home=$(id -P 2>/dev/null | cut -d: -f9)
+  case "$_colima_home" in /*) ;; *) colima_unavailable ;; esac
+  _colima_socket="$_colima_home/.colima/default/docker.sock"
+  _colima_host="unix://$_colima_socket"
+  if [ "${DOCKER_HOST+x}" = x ] && [ "$DOCKER_HOST" != "$_colima_host" ]; then
+    die '[docker_host_override] DOCKER_HOST conflicts with the default Colima Docker profile.' \
+      'Unset DOCKER_HOST, then retry.'
+  fi
+  unset DOCKER_CONTEXT
+  DOCKER_HOST=$_colima_host
+  export DOCKER_HOST
 }
 
 require_colima_bundle_env() (
@@ -17,20 +26,14 @@ require_colima_bundle_env() (
     # Stock dotenv accepts Unicode leading whitespace. Treat non-ASCII
     # leading bytes conservatively so they cannot hide a target assignment.
     { sub(/\r$/, ""); sub(/^[[:space:]\200-\377]+/, "") }
-    match($0, /^(export[[:blank:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*[:=]/) {
+    match($0, /^(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[:=]/) {
       key = substr($0, 1, RLENGTH - 1)
-      sub(/^export[[:blank:]]+/, "", key)
-      sub(/[[:blank:]]+$/, "", key)
-      if (key == "DOCKER_CONTEXT") {
-        value = substr($0, RLENGTH + 1)
-        quote = sprintf("%c", 39)
-        if (substr($0, RLENGTH, 1) == "=" &&
-            (value == "colima" || value == "\"colima\"" || value == quote "colima" quote)) next
-      } else if (key !~ /^(DOCKER_HOST|DOCKER_CONFIG|COMPOSE_(CONTEXT|DOCKER_CONTEXT|DOCKER_HOST|FILE|ENV_FILES|DISABLE_ENV_FILE|PATH_SEPARATOR))$/) {
-        next
+      sub(/^export[[:space:]]+/, "", key)
+      sub(/[[:space:]]+$/, "", key)
+      if (key ~ /^(HOME|DOCKER_(HOST|CONTEXT|CONFIG|CERT_PATH|TLS_VERIFY)|COMPOSE_(PROJECT_NAME|CONTEXT|DOCKER_CONTEXT|DOCKER_HOST|FILE|ENV_FILES|DISABLE_ENV_FILE|PATH_SEPARATOR))$/) {
+        print key
+        exit
       }
-      print key
-      exit
     }
   ' "$_env" 2>/dev/null); then
     die "[bundle_docker_target_override] Could not inspect $_env." \
@@ -44,7 +47,7 @@ prepare_colima_bundle() {
   for _colima_bundle do
     require_colima_bundle_env "$_colima_bundle" || exit 1
   done
-  select_colima_context
+  select_colima_target
 }
 
 launcher_supports_colima() {
@@ -55,13 +58,8 @@ colima_login_off() {
   printf '%s\n' "Automatic login start is off until a Colima-pinned bundle is installed. Start manually with: datacore start"
 }
 
-colima_context_matches() {
-  _colima_endpoint=$(docker context inspect colima --format '{{.Endpoints.docker.Host}}' 2>/dev/null) &&
-    [ "$_colima_endpoint" = "unix://$HOME/.colima/default/docker.sock" ]
-}
-
 colima_reachable() {
-  colima_context_matches && docker info >/dev/null 2>&1
+  env test -S "$_colima_socket" && docker info >/dev/null 2>&1
 }
 
 colima_unavailable() {
@@ -72,8 +70,10 @@ colima_unavailable() {
 
 require_no_desktop_stack() (
   _project=$1
+  select_colima_target
+  HOME=$_colima_home
+  export HOME
   _desktop_socket="$HOME/.docker/run/docker.sock"
-  unset DOCKER_HOST DOCKER_CONTEXT
   # When the app or its socket is present, probe Desktop's own socket even
   # if the user has retargeted the desktop-linux context.
   if [ -e "$_desktop_socket" ] || [ -L "$_desktop_socket" ] ||
@@ -101,19 +101,16 @@ require_no_desktop_stack() (
 )
 
 ensure_colima_runtime() {
-  select_colima_context
+  select_colima_target
   command -v docker >/dev/null 2>&1 || colima_unavailable
-  require_no_desktop_stack "$1" || exit 1
   if colima_reachable; then return 0; fi
   # The login agent and every other caller must start the same Colima profile.
   printf '%s\n' 'Starting Colima (this can take a minute).'
-  env -u COLIMA_HOME colima start --profile default --activate=false >/dev/null 2>&1 &&
+  HOME="$_colima_home" env -u COLIMA_HOME colima start --profile default --activate=false >/dev/null 2>&1 &&
     colima_reachable || colima_unavailable
-  require_no_desktop_stack "$1" || exit 1
 }
 
 require_colima_runtime() {
-  select_colima_context
-  require_no_desktop_stack "$1" || exit 1
+  select_colima_target
   colima_reachable || colima_unavailable
 }

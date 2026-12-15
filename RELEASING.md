@@ -79,13 +79,16 @@ launcher meets the Colima and recovery requirements below. The installer checks 
 selected by `<install-root>/current` before registering the login agent or rearming a saved one.
 Without the line, automatic login start stays off and users can run `datacore start` manually.
 
-The 0.1.97 login launcher must use the default Colima profile. Set `DOCKER_CONTEXT=colima`
-and delete `DOCKER_HOST` in the environment passed to Docker and bundle children. Validate that
-the context points to `unix://$HOME/.colima/default/docker.sock` before contacting the daemon.
-Use that context for every Docker readiness probe and for the final start. If Colima is down,
-run `env -u COLIMA_HOME colima start --profile default --activate=false` and wait on Colima only. If it still cannot
-be reached, return exit code 1 with `[colima_unavailable]` and the exact start command. Preserve
-the Colima environment through Compose subprocesses and bundle env loading.
+The installer, wrapper and bundle use the same Docker target on macOS. Resolve `REAL_HOME` from
+the invoking user's password database record, for example with `id -P`. Set
+`DOCKER_HOST=unix://$REAL_HOME/.colima/default/docker.sock` and unset `DOCKER_CONTEXT` in every
+Docker and Compose child's environment. Accept an inherited `DOCKER_HOST` only when it exactly
+matches that value. Ignore any inherited `DOCKER_CONTEXT`. A `HOME` override leaves the target
+unchanged. Verify that the path is a socket and that `docker info` succeeds through that endpoint
+before using it. When startup can bring up Colima, run
+`env -u COLIMA_HOME colima start --profile default --activate=false` with `HOME` set to `REAL_HOME`.
+If the socket remains unavailable, return exit code 1 with `[colima_unavailable]` and the start
+command. Linux uses native Docker.
 
 In `deploy/local-edition/support/launchd/start-datacore-local-login.ts`, resolve the install root
 from `env.DATACORE_INSTALL_ROOT` when supplied. Otherwise derive it from the lexical bundle path.
@@ -112,13 +115,20 @@ Colima or launching a standalone bundle, issue a read-only `ps -a` against Docke
 `desktop-linux` context or macOS user socket to check for containers with the same Compose
 project label. If any exist, return `[docker_desktop_stack_running]` and direct the user to remove
 the containers using the README move guide. If the app or context exists and the daemon is
-unreachable, keep automatic startup off. When an explicit installer root lacks its wrapper,
+unreachable, keep automatic startup off. Use explicit CLI flags for these read-only Desktop
+probes. Once a candidate may have launched, stop it on Colima during failure cleanup regardless
+of Desktop's state. When an explicit installer root lacks its wrapper,
 ask the user to repair the installed command and return an error.
 
-Keep Docker target overrides out of generated or migrated bundle `.env` files. The macOS
-installer and wrapper reject saved `DOCKER_HOST`, `DOCKER_CONFIG` and Compose file or env-file
-selectors, and accept a saved `DOCKER_CONTEXT` only when it is exactly `colima`. The installer
-passes `DOCKER_CONTEXT=colima` and unsets `DOCKER_HOST` for bundle children.
+Reject saved `HOME`, `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
+`DOCKER_TLS_VERIFY`, and Compose keys that select a project, file or daemon in macOS bundle `.env`
+files. These include `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE`, `COMPOSE_ENV_FILES`,
+`COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_CONTEXT`, `COMPOSE_DOCKER_CONTEXT`
+and `COMPOSE_DOCKER_HOST`. Match keys case-sensitively after trimming whitespace and an optional
+`export` prefix. Return `[bundle_docker_target_override]` with the key and filename and omit the
+assignment value. Preserve the Colima environment through bundle env loading. For installer-managed
+macOS environments, save the project as `DATACORE_LOCAL_COMPOSE_PROJECT`. If an older installer
+wrote `COMPOSE_PROJECT_NAME`, rename the key and keep its value to retain the existing project.
 
 In `support/launchd/install-macos-login-agent.ts`, pass the resolved installer root into the plist
 when it invokes the launcher. Add optional `installRoot` to `LaunchAgentOptions` and emit the
@@ -126,9 +136,8 @@ XML-escaped `DATACORE_INSTALL_ROOT` beside `PATH` in
 `support/clients/config-files.ts`. The installer already supplies the correct root to the agent
 installation command. In bundle tests, verify a pending marker causes zero Docker, Colima, and
 start calls, a marker created during the Docker wait prevents the final start, and a custom
-installer root uses its own wrapper and marker. Verify a conflicting active context and
-`DOCKER_HOST` cannot influence the Docker endpoint, and running or stopped Desktop containers
-block startup.
+installer root uses its own wrapper and marker. Verify the active context is ignored, a conflicting
+`DOCKER_HOST` is rejected, and running or stopped Desktop containers block startup.
 
 ## Why it is a script
 

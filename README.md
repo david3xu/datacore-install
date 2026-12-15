@@ -130,11 +130,13 @@ brew install colima docker
 env -u COLIMA_HOME colima start --profile default --activate=false
 ```
 
-The installer and `datacore start` start Colima if needed. They use the `colima` Docker context
-regardless of the active Docker context or `DOCKER_HOST`. On **Linux**, use native Docker Engine.
+The installer and `datacore start` start Colima if needed. They connect to the default Colima
+Docker socket under your account's home directory. They ignore `DOCKER_CONTEXT` and reject a
+`DOCKER_HOST` pointing elsewhere. On **Linux**, use native Docker Engine.
 
 If `[bundle_docker_target_override]` appears, remove the named assignment from the bundle
-`.env` file shown in the error and retry. A saved `DOCKER_CONTEXT` must be exactly `colima`.
+`.env` file shown in the error and retry. For `COMPOSE_PROJECT_NAME`, rename the key to
+`DATACORE_LOCAL_COMPOSE_PROJECT` and keep its value so the install keeps using the same project.
 
 ### Move an existing macOS install from Docker Desktop to Colima
 

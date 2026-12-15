@@ -34,7 +34,7 @@ DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
 # it to "datacore-local". An install created with a different project name would otherwise have its
 # containers started under one name and stopped, inspected and upgraded under another.
 if [ -z "${DATACORE_LOCAL_COMPOSE_PROJECT:-}" ] && [ -f "$C/.env" ]; then
-  _proj=$(grep '^COMPOSE_PROJECT_NAME=' "$C/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)
+  _proj=$(grep -E '^(DATACORE_LOCAL_COMPOSE_PROJECT|COMPOSE_PROJECT_NAME)=' "$C/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)
   if [ -n "$_proj" ]; then DATACORE_LOCAL_COMPOSE_PROJECT="$_proj"; export DATACORE_LOCAL_COMPOSE_PROJECT; fi
 fi
 
@@ -133,9 +133,11 @@ with_colima() {
     . "$_colima_lib"
     prepare_colima_bundle "$C"
     if [ "$_colima_mode" = start ]; then
-      ensure_colima_runtime "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}"
+      require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1
+      ensure_colima_runtime
+      require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1
     else
-      colima_context_matches || colima_unavailable
+      require_colima_runtime
     fi
   fi
   "$@"
@@ -242,7 +244,12 @@ EOF
     ;;
   uninstall) with_install_lock uninstall with_colima pin run_lib_script uninstall.sh "$@" ;;
 
-  connect)  run_lib_script connect.sh "$@" ;;
+  connect)
+    case "${1:-}" in
+      ''|-*|help|list|serve) run_lib_script connect.sh "$@" ;;
+      *) with_colima pin run_lib_script connect.sh "$@" ;;
+    esac
+    ;;
   enable)   not_yet enable  "Workers are turned on with: datacore worker add" ;;
   provider) run_lib_script provider.sh "$@" ;;
   worker)

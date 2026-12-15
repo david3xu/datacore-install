@@ -58,7 +58,7 @@ compose_project_for_root() {
 }
 COMPOSE_PROJECT="${DATACORE_COMPOSE_PROJECT:-}"
 if [ -z "$COMPOSE_PROJECT" ] && [ -f "$INSTALL_ROOT/current/.env" ]; then
-  COMPOSE_PROJECT=$(grep '^COMPOSE_PROJECT_NAME=' "$INSTALL_ROOT/current/.env" 2>/dev/null \
+  COMPOSE_PROJECT=$(grep -E '^(DATACORE_LOCAL_COMPOSE_PROJECT|COMPOSE_PROJECT_NAME)=' "$INSTALL_ROOT/current/.env" 2>/dev/null \
                     | head -1 | cut -d= -f2- || true)
 fi
 [ -n "$COMPOSE_PROJECT" ] || COMPOSE_PROJECT=$(compose_project_for_root "$INSTALL_ROOT")
@@ -420,7 +420,11 @@ prepare_previous_runtime() {
   fi
   DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
     die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME. Repair $PREVIOUS_DIR/.env, then run: datacore update"
-  _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
+  if [ "$PLATFORM_OS" = macos ]; then
+    _old_project=$(update_env_value "$PREVIOUS_DIR/.env" DATACORE_LOCAL_COMPOSE_PROJECT)
+  else
+    _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
+  fi
   _old_project=${_old_project:-datacore-local}
   if [ -n "${DATACORE_COMPOSE_PROJECT:-}" ] && [ "$COMPOSE_PROJECT" != "$_old_project" ]; then
     die "[update_backup_failed] The previous stack uses Compose project $_old_project." \
@@ -644,7 +648,10 @@ prepare_env() {
   # costs nothing and leaves a complete .env behind; start_stack runs the same script again once the
   # map is in place.
   if [ ! -f .env ]; then
-    if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$BUNDLE_DIR"; fi
+    if [ "${PLATFORM_OS:-}" = macos ]; then
+      prepare_colima_bundle "$BUNDLE_DIR"
+      require_colima_runtime
+    fi
     _envlog="${TMPDIR:-/tmp}/datacore-env.$$.log"
     DATACORE_HOME="$DATA_HOME" DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 \
       ./install-datacore-local.sh >"$_envlog" 2>&1 || true
@@ -757,15 +764,12 @@ WS_COPIES
   fi
   # <<< worker-project-map
 
-  # Compose derives its project name from the directory, which is the 'current' symlink. Pinning it
-  # stops a hand-run 'docker compose' here from forking a second stack. It does not rename the
-  # bundle's own stack, which uses a fixed project name of its own.
-  grep -q '^COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
-  # COMPOSE_PROJECT_NAME in .env only governs a hand-run `docker compose` in the bundle directory.
-  # The bundle's own scripts read DATACORE_LOCAL_COMPOSE_PROJECT, so without exporting it the
-  # DATACORE_COMPOSE_PROJECT knob renamed nothing and two installs still drove one set of
-  # containers: the second install reconciled the first install's running stack to its own config.
-  # The default is unchanged, so an existing install's containers keep their names across an upgrade.
+  # Persist the bundle's project on macOS without writing a Compose override.
+  if [ "$PLATFORM_OS" = macos ]; then
+    grep -q '^DATACORE_LOCAL_COMPOSE_PROJECT=' .env || printf 'DATACORE_LOCAL_COMPOSE_PROJECT=%s\n' "$COMPOSE_PROJECT" >> .env
+  else
+    grep -q '^COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
+  fi
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
   ok "configuration prepared (nothing for you to edit)"
 }
@@ -786,9 +790,9 @@ die() { printf '%s\n' "$@" >&2; exit 1; }
 
 if [ "$PLATFORM_OS" = macos ]; then
   . "$COLIMA_LIB"
-  select_colima_context
   # Runtime checks can call the real CLI without entering this guard again.
   docker() { "$UPDATE_DOCKER" "$@"; }
+  require_colima_runtime
 fi
 
 guard_start() {
@@ -827,6 +831,7 @@ guard_start() {
   case "$UPDATE_PHASE" in
     backup-taken|candidate-launching)
       if [ "$UPDATE_PHASE" = backup-taken ] || [ "$BUNDLE_DIR" != "$UPDATE_CANDIDATE" ]; then
+        if [ "$PLATFORM_OS" = macos ]; then require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1; fi
         BUNDLE_DIR="$UPDATE_CANDIDATE" write_update_phase candidate-launching
       fi ;;
     *) exit 1 ;;
@@ -880,11 +885,14 @@ start_stack() {
   _gate_passed="$TMP/startup-gate-passed"
   _start_path=$PATH
   if [ -n "$PREVIOUS_DIR" ]; then
-    require_update_runtime
+    require_update_launch_runtime
     prepare_upgrade_guard
     _start_path="$TMP/update-bin:$PATH"
   else
-    if [ "${PLATFORM_OS:-}" = macos ]; then require_colima_runtime "$COMPOSE_PROJECT"; fi
+    if [ "${PLATFORM_OS:-}" = macos ]; then
+      require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1
+      require_colima_runtime
+    fi
     point_current_at "$BUNDLE_DIR"
   fi
   if [ "$_cmd" != ./start-datacore-local.sh ]; then
@@ -953,7 +961,10 @@ RUN_STARTUP_GATE
 # installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
 # add` can enable any of them later without minting anything.
 lean_workers() {
-  if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$INSTALL_ROOT/current"; fi
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    prepare_colima_bundle "$INSTALL_ROOT/current"
+    require_colima_runtime
+  fi
   _w="$BIN_DIR/lib/worker.sh"
   if [ ! -f "$_w" ]; then
     die "The worker helper is missing at $_w. Re-run the installer to restore it."
@@ -1045,7 +1056,8 @@ report_container_host() {
 ensure_container_runtime() {
   if [ "$PLATFORM_OS" = macos ]; then
     . "$COLIMA_LIB"
-    ensure_colima_runtime "$COMPOSE_PROJECT"
+    require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1
+    ensure_colima_runtime
     ok "Colima is running"
     report_container_host
     return
@@ -1204,6 +1216,7 @@ gate_on_doctor() {
   if [ "${PLATFORM_OS:-}" = macos ]; then
     . "$COLIMA_LIB"
     prepare_colima_bundle "$BUNDLE_DIR"
+    require_colima_runtime
   fi
   _dlog="${TMPDIR:-/tmp}/datacore-doctor.$$.log"
   _doctor_status=0
@@ -1306,7 +1319,11 @@ ensure_front_door_identity() {
   # The value is piped straight into the tokens file: putting a bearer token in a shell variable or
   # on a command line is how it ends up in a process listing or a shell history.
   _mint="${TMPDIR:-/tmp}/datacore-mint.$$"
-  if ! (cd "$BUNDLE_DIR" && docker compose -f docker-compose.yml exec -T runtime \
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    prepare_colima_bundle "$BUNDLE_DIR"
+    require_colima_runtime
+  fi
+  if ! (cd "$BUNDLE_DIR" && docker compose -p "$COMPOSE_PROJECT" -f docker-compose.yml exec -T runtime \
           /app/datacore agent-create --agent-id "$_fd" \
           --scopes 'events:read,events:write,facts:read,tasks:read,tasks:write') >"$_mint" 2>&1; then
     info "could not mint the front-door token; Claude Code keeps the recovery bundle"
@@ -1526,14 +1543,14 @@ install_command() {
   done
   chmod +x "$CLI_STAGE/datacore"
   if [ "${PLATFORM_OS:-}" = macos ]; then
-    ( . "$CLI_STAGE/lib/colima.sh" && command -v prepare_colima_bundle >/dev/null 2>&1 ) ||
+    ( . "$CLI_STAGE/lib/colima.sh" && command -v select_colima_target >/dev/null 2>&1 ) ||
       die "[update_recovery_unavailable] This release must ship the current Colima helper."
   fi
   if [ -e "${UPDATE_STATE:-}" ] || [ -L "${UPDATE_STATE:-}" ] ||
      { [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; }; then
     [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
       ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v require_update_state_v2 >/dev/null 2>&1 &&
-        { [ "${PLATFORM_OS:-}" != macos ] || command -v prepare_colima_update_targets >/dev/null 2>&1; } ) &&
+        { [ "${PLATFORM_OS:-}" != macos ] || command -v require_update_launch_runtime >/dev/null 2>&1; } ) &&
       DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
         grep -qF '[--restore-backup]' ||
       die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
@@ -1712,9 +1729,9 @@ main() {
     # A pending transaction may have been created by a helper without the
     # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
     if [ "${PLATFORM_OS:-}" = macos ] && ! (
-      [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v prepare_colima_bundle >/dev/null 2>&1 &&
+      [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
         [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
-        command -v prepare_colima_update_targets >/dev/null 2>&1
+        command -v require_update_launch_runtime >/dev/null 2>&1
     ); then
       step "Downloading";             download_and_verify
       _requested_bundle=$BUNDLE_DIR

@@ -16,6 +16,9 @@ class CliGuardTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="datacore-cli-test-")
         self.home = Path(self.tmp.name)
+        self.real_home = self.home
+        self.socket = self.real_home / ".colima/default/docker.sock"
+        self.socket.parent.mkdir(parents=True)
         self.install_root = self.home / ".datacore"
         self.current = self.install_root / "current"
         self.current.mkdir(parents=True)
@@ -47,26 +50,35 @@ class CliGuardTests(unittest.TestCase):
         fake_uname = self.home / "uname"
         fake_uname.write_text('#!/bin/sh\nprintf "%s\\n" "$TEST_OS"\n')
         fake_uname.chmod(0o755)
+        fake_id = self.home / "id"
+        fake_id.write_text('#!/bin/sh\ntest "$1" = -P\nprintf "test:*:1:1::0:0:Test:%s:/bin/sh\\n" "$TEST_REAL_HOME"\n')
+        fake_id.chmod(0o755)
+        fake_test = self.home / "test"
+        fake_test.write_text('''#!/bin/sh
+# Model socket presence without binding a socket in a restricted test runner.
+if [ "$1" = -S ] && [ -f "$TEST_REAL_HOME/colima-socket-ready" ]; then
+  [ "$2" = "$TEST_REAL_HOME/.colima/default/docker.sock" ]
+else
+  exec /bin/test "$@"
+fi
+''')
+        fake_test.chmod(0o755)
 
         fake_docker = self.home / "docker"
         fake_docker.write_text(r"""#!/bin/sh
 set -eu
+test "$DOCKER_HOST" = "unix://$TEST_REAL_HOME/.colima/default/docker.sock"
+test "${DOCKER_CONTEXT+x}" != x
 case "$*" in
   'context inspect desktop-linux')
-    test "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}" = ''
     test "${TEST_DESKTOP_OFFLINE:-0}" = 1
     exit $? ;;
   '--context desktop-linux '*)
-    test "${DOCKER_HOST+x}${DOCKER_CONTEXT+x}" = ''
     exit 1 ;;
 esac
-test "$DOCKER_CONTEXT" = colima
-test "${DOCKER_HOST+x}" != x
 case "$*" in
-  'context inspect colima --format {{.Endpoints.docker.Host}}')
-    printf '%s\n' "${TEST_COLIMA_ENDPOINT:-unix://$HOME/.colima/default/docker.sock}" ;;
-  info) test -f "$HOME/colima-running" ;;
-  'compose up') touch "$HOME/compose-invoked" ;;
+  info) touch "$TEST_REAL_HOME/colima-info" ;;
+  'compose up') touch "$TEST_REAL_HOME/compose-invoked" ;;
   *) exit 99 ;;
 esac
 """)
@@ -77,9 +89,10 @@ esac
 set -eu
 test "$*" = 'start --profile default --activate=false'
 test "${COLIMA_HOME+x}" != x
+test "$HOME" = "$TEST_REAL_HOME"
 touch "$HOME/colima-invoked"
 test "${TEST_COLIMA_FAIL:-0}" = 0
-touch "$HOME/colima-running"
+touch "$HOME/colima-socket-ready"
 """)
         fake_colima.chmod(0o755)
 
@@ -88,12 +101,14 @@ touch "$HOME/colima-running"
 
     def run_cli(self, *args, **test_env):
         env = {
-            **os.environ,
+            **{key: value for key, value in os.environ.items()
+               if key not in ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_HOME")},
             "HOME": str(self.home),
             "TMPDIR": str(self.home),
             "PATH": f"{self.home}:{os.environ['PATH']}",
             "DATACORE_INSTALL_ROOT": str(self.install_root),
             "TEST_OS": "Linux",
+            "TEST_REAL_HOME": str(self.real_home),
             **test_env,
         }
         return subprocess.run(
@@ -132,15 +147,35 @@ touch "$HOME/colima-running"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.restore_marker.exists())
 
-    def test_start_ignores_the_active_context_and_host_override_and_starts_colima(self):
+    def test_start_ignores_inherited_context_and_accepts_the_exact_host(self):
         result = self.run_cli(
-            "start", TEST_OS="Darwin", DOCKER_CONTEXT="default", DOCKER_HOST="unix:///elsewhere.sock",
+            "start", TEST_OS="Darwin", DOCKER_CONTEXT="default", DOCKER_HOST=f"unix://{self.socket}",
             COLIMA_HOME="/elsewhere",
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.home / "colima-invoked").exists())
         self.assertTrue((self.home / "compose-invoked").exists())
         self.assertTrue(self.start_marker.exists())
+
+    def test_start_refuses_an_inherited_host_that_differs(self):
+        for host in ("unix:///fixture-private.sock", ""):
+            with self.subTest(host_is_empty=not host):
+                result = self.run_cli("start", TEST_OS="Darwin", DOCKER_HOST=host)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("[docker_host_override]", result.stderr)
+                self.assertNotIn("fixture-private", result.stderr)
+                self.assertFalse((self.home / "colima-invoked").exists())
+                self.assertFalse(self.start_marker.exists())
+
+    def test_start_uses_account_home_even_if_home_is_changed(self):
+        other_home = self.home / "alternate home"
+        other_home.mkdir()
+        result = self.run_cli("start", TEST_OS="Darwin", HOME=str(other_home), DOCKER_CONTEXT="colima")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.home / "colima-socket-ready").exists())
+        self.assertTrue((self.home / "colima-info").exists())
+        self.assertTrue((self.home / "compose-invoked").exists())
+        self.assertTrue((other_home / "start-invoked").exists())
 
     def test_colima_start_failure_blocks_the_bundle_start(self):
         result = self.run_cli("start", TEST_OS="Darwin", TEST_COLIMA_FAIL="1")
@@ -174,11 +209,16 @@ touch "$HOME/colima-running"
         self.assertEqual(config.read_text(), assignment)
         self.assertFalse(self.start_marker.exists())
 
-    def test_retargeted_colima_context_blocks_the_bundle_start(self):
-        result = self.run_cli("start", TEST_OS="Darwin", TEST_COLIMA_ENDPOINT="unix:///elsewhere.sock")
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("[colima_unavailable]", result.stderr)
-        self.assertFalse((self.home / "compose-invoked").exists())
+    def test_missing_socket_or_regular_file_is_unavailable_without_a_docker_probe(self):
+        for socket_present in (False, True):
+            with self.subTest(regular_file=socket_present):
+                if socket_present:
+                    self.socket.touch()
+                result = self.run_cli("status", TEST_OS="Darwin")
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("[colima_unavailable]", result.stderr)
+                self.assertIn("colima start", result.stderr)
+                self.assertFalse((self.home / "colima-info").exists())
 
     def test_recovery_blocks_any_wrapper_path_that_can_start_services(self):
         (self.install_root / ".pre-update-backup").write_text("candidate-launching\n")
