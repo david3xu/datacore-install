@@ -605,6 +605,35 @@ class InstallFlowTests(unittest.TestCase):
                 self.assertNotIn("start previous", (self.home / "calls").read_text())
                 self.assertIn("[rollback_recovery_pending]", self.run_recovery_cli("start").stderr)
 
+    def test_upgrade_guard_reports_why_it_refuses_to_run(self):
+        root, previous, target, data, _ = self.prepare_upgrade()
+        state = root / ".pre-update-backup"
+        cases = [
+            ("invalid-state", "broken", data, "compose up", "[rollback_state_invalid]"),
+            ("invalid-data", "backup-taken", "relative", "compose up", "DATACORE_HOME must be an absolute path"),
+            ("wrong-phase", "restoring", data, "compose up", "startup is blocked during update phase 'restoring'"),
+            ("wrong-image", "backup-taken", data, "load -i /previous/image.tar", "loads are limited to the candidate bundle"),
+        ]
+        for label, phase, candidate_data, args, diagnostic in cases:
+            with self.subTest(label=label):
+                state.write_text("\n".join([
+                    phase, str(previous), str(target), str(data.resolve()), "fixture-project", "backup.tar.gz",
+                    "digest", "update-runtime-v2", "linux", "default", "unix:///var/run/docker.sock", "linux-daemon",
+                ]) + "\n")
+                (target / ".env").write_text(f'DATACORE_HOME="{candidate_data}"\n')
+                result = shell(
+                    self.installer_with_local_bundle() +
+                    f'TMP="$HOME/{label}"; mkdir "$TMP"\n'
+                    f'BUNDLE_DIR={shlex.quote(str(target.resolve()))}\n'
+                    'PATH="$HOME:$PATH"; export PATH\n'
+                    'RECOVERY_LIB="$PWD/lib/update-recovery.sh"\n'
+                    'PLATFORM_OS=linux\nCOMPOSE_PROJECT=fixture-project\n'
+                    'prepare_upgrade_guard\ncd "$BUNDLE_DIR"\n'
+                    f'"$TMP/update-bin/docker" {args}', self.home,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+
     def test_failure_before_the_startup_callback_stops_the_candidate(self):
         fixture = self.prepare_upgrade()
         result = self.run_transactional_startup(fixture, MISSING_CLI, "export FAIL_BEFORE_GATE=1 FAIL_CANDIDATE_STOP=1")
@@ -1964,6 +1993,9 @@ install_command
                     self.assertIn(message, result.stdout)
                     self.assertEqual(result.stderr, "")
                     self.assertEqual((retried.returncode, retried.stdout, retried.stderr), (0, message + "\n", ""))
+                    if code == 1:
+                        skipped = shell(retry + ' "$HOME/install/current"', self.home)
+                        self.assertEqual((skipped.returncode, skipped.stdout, skipped.stderr), (1, "", message + "\n"))
                 else:
                     self.assertEqual(result.returncode, 1)
                     self.assertIn(f"\n{message}\n", result.stderr)
@@ -2043,18 +2075,40 @@ raise SystemExit(37)
         (root / "current").symlink_to(bundle, target_is_directory=True)
         (bundle / "bundle-capabilities.txt").write_text("launcher-colima-pinned\n")
         helper = bundle / "install-macos-login-agent.sh"
-        helper.write_text("#!/bin/sh\nprintf called > \"$HOME/login-called\"\n")
-        helper.chmod(0o755)
-        result = shell(
-            "ok() { :; }; info() { :; }; warn() { :; }; die() { exit 1; }\n"
-            "uname() { case \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac; }\n"
-            "launchctl() { return 0; }; check_recovery_pending() { :; }\n" + function("detect_platform") + "\n" +
-            function("install_login_agent") + "\n" +
-            ". ./lib/colima.sh\nBIN_DIR=$HOME/bin\nINSTALL_ROOT=$HOME/install\n"
-            "detect_platform\ninstall_login_agent", self.home,
+        helper.write_text(
+            '#!/bin/sh\n'
+            'test "$DOCKER_HOST" = "unix://$HOME/.colima/default/docker.sock" || exit 1\n'
+            'printf called > "$HOME/login-called"\n'
         )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue((self.home / "login-called").exists())
+        helper.chmod(0o755)
+        login = (
+            "ok() { :; }; info() { :; }; warn() { printf '%s\\n' \"$@\" >&2; }\n"
+            "die() { printf '%s\\n' \"$@\" >&2; exit 1; }\n"
+            "uname() { case \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac; }\n"
+            "launchctl() { return 0; }; check_recovery_pending() { :; }\n" +
+            function("detect_platform") + "\n" + function("install_login_agent") + "\n" +
+            ". ./lib/colima.sh\nBIN_DIR=$HOME/bin\nINSTALL_ROOT=$HOME/install\n"
+            "detect_platform\ninstall_login_agent"
+        )
+        marker = self.home / "login-called"
+        with self.subTest(account="missing"):
+            result = shell("id() { return 1; }\n" + login, self.home)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("[colima_unavailable] Could not determine the current account's home directory", result.stderr)
+            self.assertFalse(marker.exists())
+        with self.subTest(account="fixture"):
+            result = shell(
+                """id() {
+                    case "$1" in
+                      -P) printf 'fixture:*:1:1::0:0:Fixture:%s:/bin/sh\\n' "$HOME" ;;
+                      -u) echo 1 ;;
+                      *) return 2 ;;
+                    esac
+                }
+                """ + login, self.home,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(marker.exists(), result.stderr)
 
     def test_piped_licence_prompt_fails_without_recording_acceptance(self):
         bundle = self.home / "bundle"

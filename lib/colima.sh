@@ -3,8 +3,13 @@
 
 select_colima_target() {
   # Darwin's id -P returns the invoking user's password database record.
-  _colima_home=$(id -P 2>/dev/null | cut -d: -f9)
-  case "$_colima_home" in /*) ;; *) colima_unavailable ;; esac
+  _colima_account=$(id -P 2>/dev/null) || _colima_account=''
+  _colima_home=$(printf '%s\n' "$_colima_account" | cut -s -d: -f9)
+  case "$_colima_home" in
+    /*) ;;
+    *) die "[colima_unavailable] Could not determine the current account's home directory for the default Colima profile." \
+        "Retry from the macOS account that runs Colima." ;;
+  esac
   _colima_socket="$_colima_home/.colima/default/docker.sock"
   _colima_host="unix://$_colima_socket"
   if [ "${DOCKER_HOST+x}" = x ] && [ "$DOCKER_HOST" != "$_colima_host" ]; then

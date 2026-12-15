@@ -912,10 +912,13 @@ guard_start() {
     fi
   done
   . "$RECOVERY_LIB"
-  read_update_state || exit 1
+  read_update_state || invalid_update_state
   require_update_runtime
   _candidate_home=$(update_env_value "$UPDATE_CANDIDATE/.env" DATACORE_HOME)
-  case "$_candidate_home" in /*) ;; *) exit 1 ;; esac
+  case "$_candidate_home" in
+    /*) ;;
+    *) die 'Candidate DATACORE_HOME must be an absolute path before the update can start.' ;;
+  esac
   if [ "$(cd -P "$_candidate_home" && pwd -P)" != "$DATA_HOME" ]; then
     echo 'Candidate DATACORE_HOME does not match the stopped pre-update snapshot.' >&2
     exit 1
@@ -924,9 +927,10 @@ guard_start() {
     backup-taken|candidate-launching)
       if [ "$UPDATE_PHASE" = backup-taken ] || [ "$BUNDLE_DIR" != "$UPDATE_CANDIDATE" ]; then
         if [ "$PLATFORM_OS" = macos ]; then require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1; fi
-        BUNDLE_DIR="$UPDATE_CANDIDATE" write_update_phase candidate-launching
+        BUNDLE_DIR="$UPDATE_CANDIDATE" write_update_phase candidate-launching ||
+          die 'Could not record that the update candidate is starting.'
       fi ;;
-    *) exit 1 ;;
+    *) die "Candidate startup is blocked during update phase '$UPDATE_PHASE'." ;;
   esac
 }
 
@@ -935,7 +939,10 @@ case "${0##*/}:${1:-}" in
   docker-compose:*) guard_start "$@"; exec "$UPDATE_DOCKER_COMPOSE" "$@" ;;
   docker:compose) ( shift; guard_start "$@" ) || exit 1 ;;
   docker:load)
-    case "${3:-}" in "$UPDATE_CANDIDATE"/images/*.tar) ;; *) exit 1 ;; esac ;;
+    case "${3:-}" in
+      "$UPDATE_CANDIDATE"/images/*.tar) ;;
+      *) die 'Docker image loads are limited to the candidate bundle during an update.' ;;
+    esac ;;
   docker:run)
     # Local Edition's Compose-in-Docker fallback mounts a mirrored bundle at /workspace.
     if [ "$#" -ge 11 ] && [ "$4" = /docker-compose ] && [ "${8%:/workspace}" != "$8" ]; then
@@ -1456,9 +1463,8 @@ fi
 case "$status" in
   0) printf '%s\n' 'registered with Claude Desktop'; exit 0 ;;
   1)
-    printf '%s\n' 'the generated Claude Desktop entry named no server; skipped'
-    if [ "$#" -eq 0 ]; then exit 0; fi
-    exit 1
+    diagnostic='the generated Claude Desktop entry named no server; skipped'
+    if [ "$#" -eq 0 ]; then printf '%s\n' "$diagnostic"; exit 0; fi
     ;;
   2) diagnostic='The Claude Desktop merge helper received incorrect arguments.' ;;
   3) diagnostic='The Claude Desktop merge helper could not read or write a required file.' ;;
