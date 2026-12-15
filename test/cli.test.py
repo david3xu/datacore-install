@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -29,7 +30,16 @@ class CliGuardTests(unittest.TestCase):
         (self.cli.parent / "lib/colima.sh").write_text(colima_helper.replace(
             " /Applications/Docker.app /var/run/docker.sock",
             ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"',
+        ).replace(
+            'env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl', '"$HOME/desktop-curl"',
         ))
+        bun = self.home / "bun"
+        fs_fixture = REPO / "test/fixtures/docker-desktop-fs.cjs"
+        bun.write_text(f'#!/bin/sh\nexec node --require {shlex.quote(str(fs_fixture))} "$@"\n')
+        bun.chmod(0o755)
+        desktop_curl = self.home / "desktop-curl"
+        desktop_curl.write_text("#!/bin/sh\nprintf '%s\\n200' '[]'\n")
+        desktop_curl.chmod(0o755)
 
         self.backup_marker = self.home / "backup-invoked"
         self.restore_marker = self.home / "restore-invoked"
@@ -77,15 +87,6 @@ fi
 set -eu
 test "$DOCKER_HOST" = "unix://$TEST_REAL_HOME/.colima/default/docker.sock"
 test "${DOCKER_CONTEXT+x}" != x
-case "$*" in
-  'context ls --format {{.Name}}|{{.DockerEndpoint}}')
-    if [ "${TEST_DESKTOP_OFFLINE:-0}" = 1 ]; then
-      printf '%s\n' "desktop-linux|unix://$TEST_REAL_HOME/.docker/run/docker.sock"
-    fi
-    exit 0 ;;
-  "--host unix://$TEST_REAL_HOME/.docker/run/docker.sock "*)
-    exit 1 ;;
-esac
 case "$*" in
   info) touch "$TEST_REAL_HOME/colima-info" ;;
   'compose up') touch "$TEST_REAL_HOME/compose-invoked" ;;
@@ -195,20 +196,30 @@ touch "$HOME/colima-socket-ready"
         self.assertTrue((self.home / "colima-invoked").exists())
         self.assertFalse(self.start_marker.exists())
 
-    def test_manual_start_can_record_and_reuse_clearance_for_an_offline_desktop(self):
-        options = {"TEST_OS": "Darwin", "TEST_DESKTOP_OFFLINE": "1"}
+    def test_desktop_clearance_is_required_for_start_backup_and_restore(self):
+        options = {"TEST_OS": "Darwin"}
+        (self.home / "Applications/Docker.app").mkdir(parents=True)
         clearance = self.install_root / ".docker-desktop-cleared"
         clearance.symlink_to(self.home)
-        result = self.run_cli("start", **options)
-        self.assertIn("[docker_desktop_unverified]", result.stderr)
-        self.assertFalse(self.start_marker.exists())
+        for args in (("start", "--confirm-no-docker-desktop-stack"),
+                     ("backup",), ("restore", "archive.tar.gz")):
+            with self.subTest(args=args):
+                result = self.run_cli(*args, **options)
+                self.assertIn("[docker_desktop_unverified]", result.stderr)
+        for marker in (self.start_marker, self.backup_marker, self.restore_marker):
+            self.assertFalse(marker.exists())
         self.assertTrue(clearance.is_symlink())
-        result = self.run_cli("start", "--confirm-no-docker-desktop-stack", **options)
+        desktop = self.home / ".docker/run/docker.sock"
+        desktop.parent.mkdir(parents=True)
+        desktop.touch()
+        desktop.with_suffix(".sock.fixture-socket").touch()
+        result = self.run_cli("start", **options)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(clearance.is_file())
         self.assertFalse(clearance.is_symlink())
         self.assertTrue(self.start_marker.exists())
         self.start_marker.unlink()
+        desktop.unlink()
         result = self.run_cli("start", **options)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.start_marker.exists())

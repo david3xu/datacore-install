@@ -31,8 +31,8 @@ Use this text in the Datacore 0.1.97 release notes.
 > configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
 > with no data skips the snapshot. Local Edition on macOS requires Colima. An update refuses
 > if Docker Desktop still has Datacore containers, including stopped ones. If Docker Desktop is
-> installed or configured but unreachable, the installer requires explicit confirmation that
-> the containers were removed or Docker Desktop was uninstalled. If the installer cannot verify
+> detected, the installer requires a clearance marker or a successful Desktop API check
+> showing zero Datacore containers. If the installer cannot verify
 > runtime access, shutdown, or the backup,
 > it holds starts and prints how to retry. After a verified backup, an early failure can restart
 > the previous release with its existing data. Once the candidate may have started, a failed
@@ -111,12 +111,12 @@ installs, run `<root>/bin/datacore start` with `DATACORE_INSTALL_ROOT` set to th
 starting Colima. The wrapper takes the install lock, checks the marker again, and checks for a
 competing Desktop stack before it starts Colima. Use the direct bundle start only for standalone
 bundles that have neither an installer wrapper nor an explicit installer root. Before starting
-Colima or launching a standalone bundle, issue a read-only `ps -a` against Docker Desktop's
-`desktop-linux` context or macOS user socket to check for containers with the same Compose
-project label. If any exist, return `[docker_desktop_stack_running]` and direct the user to remove
-the containers using the README move guide. If the app or context exists and the daemon is
-unreachable, keep automatic startup off. Use explicit CLI flags for these read-only Desktop
-probes. Once a candidate may have launched, stop it on Colima during failure cleanup regardless
+Colima or launching a standalone bundle, apply the Desktop detection rules in the bundle README.
+When traces exist, require a regular clearance marker or an HTTP 200 response from
+`/containers/json?all=1` on a verified final Desktop socket path. Check the Compose project label,
+Datacore image basenames, and mounts of the bundle's Postgres data directory. If clearance fails,
+return `[docker_desktop_unverified]` and keep automatic startup off.
+Once a candidate may have launched, stop it on Colima during failure cleanup regardless
 of Desktop's state. When an explicit installer root lacks its wrapper,
 ask the user to repair the installed command and return an error.
 

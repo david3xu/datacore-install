@@ -789,7 +789,7 @@ prepare_upgrade_guard() {
   # guard's inputs beside its executable in the installer's private temp dir.
   printf '%s\n' "$UPDATE_DOCKER" "$UPDATE_DOCKER_COMPOSE" "$UPDATE_CANDIDATE" \
     "$INSTALL_ROOT" "$RECOVERY_LIB" "$UPDATE_STATE" "$PLATFORM_OS" "$COLIMA_LIB" \
-    "${CONFIRM_NO_DOCKER_DESKTOP_STACK:-0}" "$COMPOSE_PROJECT" "${DOCKER_HOST:-}" "${DOCKER_CONTEXT:-}" \
+    "$COMPOSE_PROJECT" "${DOCKER_HOST:-}" "${DOCKER_CONTEXT:-}" \
     > "$TMP/update-bin/config"
   cat > "$TMP/update-bin/docker" <<'GUARD'
 #!/bin/sh
@@ -806,7 +806,6 @@ die() { printf '%s\n' "$@" >&2; exit 1; }
   IFS= read -r UPDATE_STATE &&
   IFS= read -r PLATFORM_OS &&
   IFS= read -r COLIMA_LIB &&
-  IFS= read -r CONFIRM_NO_DOCKER_DESKTOP_STACK &&
   IFS= read -r UPDATE_PROJECT &&
   IFS= read -r UPDATE_HOST &&
   IFS= read -r UPDATE_CONTEXT
@@ -919,7 +918,7 @@ start_stack() {
     _start_path="$TMP/update-bin:$PATH"
   else
     if [ "${PLATFORM_OS:-}" = macos ]; then
-      require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1
+      require_no_desktop_stack "$COMPOSE_PROJECT" "$INSTALL_ROOT" "$BUNDLE_DIR" || exit 1
       require_colima_runtime
     fi
     point_current_at "$BUNDLE_DIR"
@@ -1085,7 +1084,7 @@ report_container_host() {
 ensure_container_runtime() {
   if [ "$PLATFORM_OS" = macos ]; then
     . "$COLIMA_LIB"
-    require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1
+    require_no_desktop_stack "$COMPOSE_PROJECT" "$INSTALL_ROOT" "$BUNDLE_DIR" || exit 1
     ensure_colima_runtime
     ok "Colima is running"
     report_container_host
@@ -1572,7 +1571,7 @@ install_command() {
   done
   chmod +x "$CLI_STAGE/datacore"
   if [ "${PLATFORM_OS:-}" = macos ]; then
-    ( . "$CLI_STAGE/lib/colima.sh" && command -v select_colima_target >/dev/null 2>&1 ) ||
+    ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_trace >/dev/null 2>&1 ) ||
       die "[update_recovery_unavailable] This release must ship the current Colima helper."
   fi
   if [ -e "${UPDATE_STATE:-}" ] || [ -L "${UPDATE_STATE:-}" ] ||
@@ -1744,28 +1743,32 @@ EOF
 # ---------------------------------------------------------------- main
 
 main() {
+  # Accept the old confirmation flag for callers already using it.
   case "$#:${1:-}" in
-    0:) CONFIRM_NO_DOCKER_DESKTOP_STACK=0 ;;
-    1:--confirm-no-docker-desktop-stack) CONFIRM_NO_DOCKER_DESKTOP_STACK=1 ;;
-    *) die "Usage: sh install.sh [--confirm-no-docker-desktop-stack]" ;;
+    0:|1:--confirm-no-docker-desktop-stack) ;;
+    *) die "Usage: sh install.sh" ;;
   esac
-  export CONFIRM_NO_DOCKER_DESKTOP_STACK
   say ""; say "${B}Installing Datacore${R}"
   step "Checking your machine";      detect_platform
   _requested_bundle=''
+  _mac_bun_ready=0
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
     # A pending transaction may have been created by a helper without the
     # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
     if [ "${PLATFORM_OS:-}" = macos ] && ! (
       [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
-        command -v record_desktop_clearance >/dev/null 2>&1 &&
+        command -v docker_desktop_trace >/dev/null 2>&1 &&
         [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
         command -v require_update_launch_runtime >/dev/null 2>&1
     ); then
       step "Downloading";             download_and_verify
       _requested_bundle=$BUNDLE_DIR
       step "Installing the command";  install_command
+    fi
+    if [ "$PLATFORM_OS" = macos ]; then
+      ensure_bun
+      _mac_bun_ready=1
     fi
     step "Checking the update runtime"
     prepare_pending_update
@@ -1798,10 +1801,10 @@ main() {
     info "Staged $BUNDLE_DIR. The previous version remains selected. Run datacore update to activate a new bundle."
     return
   fi
+  if [ "$PLATFORM_OS" = macos ] && [ "$_mac_bun_ready" = 0 ]; then ensure_bun; fi
   if [ -z "$PREVIOUS_DIR" ] && [ "$PLATFORM_OS" = macos ]; then
     prepare_colima_bundle "$BUNDLE_DIR"
     step "Preparing the runtime";     ensure_container_runtime
-    ensure_bun
   fi
   if [ -n "$PREVIOUS_DIR" ]; then
     RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
@@ -1811,7 +1814,7 @@ main() {
       die "[update_recovery_unavailable] This release ships an incompatible recovery helper."
     step "Checking the previous stack's runtime"
     prepare_previous_runtime
-    ensure_bun
+    if [ "$PLATFORM_OS" != macos ]; then ensure_bun; fi
     _startup_support=$(mktemp "$BIN_DIR/lib/.update-startup.XXXXXXXX")
     startup_gate_functions > "$_startup_support" &&
       mv -f "$_startup_support" "$BIN_DIR/lib/update-startup.sh" ||

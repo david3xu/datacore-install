@@ -146,24 +146,17 @@ endings, one uppercase `KEY=value` assignment per line and an optional `export `
    the installed bundle directory. Keep the existing data directory and any backups. Leave
    volume deletion disabled and disable any old startup job that could recreate the Desktop
    stack. Do this even if Docker Desktop is currently shut down, before starting with Colima.
-2. Install and start Colima using the commands above, then run the updated installer against
-   the same install root. The installer keeps the existing Datacore data directory.
+2. Leave Docker Desktop reachable and run the updated installer against the same install
+   root. The installer keeps the existing Datacore data directory and checks the Desktop API
+   for all containers, including stopped ones, before it starts Colima.
+3. Quit Docker Desktop after the installer records clearance.
 
 `[docker_desktop_stack_running]` means Docker Desktop still has Datacore containers, which can
 include stopped containers. Complete step 1 before retrying. If you see
 `[docker_desktop_unverified]`, open Docker Desktop once so the installer can check for Datacore
-containers, and remove any it finds. If you already removed the containers or uninstalled
-Docker Desktop, you can confirm that when you run the installer.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/main/install.sh |
-  sh -s -- --confirm-no-docker-desktop-stack
-```
-
-The same flag works with `datacore update`, `datacore recover`, and `datacore start`.
-When Docker Desktop is detected, a successful check or an explicit confirmation for an
-unreachable Desktop records clearance in `<install-root>/.docker-desktop-cleared`. You can
-then quit Desktop. Remove the marker before recreating any Datacore containers in Docker Desktop.
+containers, and remove any it finds. A successful check with zero Datacore containers
+records clearance in `<install-root>/.docker-desktop-cleared`. Remove the marker before
+recreating any Datacore containers in Docker Desktop.
 
 You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
 scripts run on bun; if your machine has none, the installer puts a private copy in

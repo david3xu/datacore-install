@@ -21,11 +21,11 @@ read_colima_bundle_project() (
   _env=$1/.env
   [ -e "$_env" ] || [ -L "$_env" ] || exit 0
   # Validate before a bundle or Compose can interpret the file. Only return
-  # the project identity on success, and never include values in diagnostics.
+  # the requested settings on success, and never include values in diagnostics.
   # BSD awk truncates records at NUL, so turn it into a detectable control byte.
   if [ ! -f "$_env" ] || ! _result=$(
     {
-      { LC_ALL=C tr '\000' '\001' || printf '\001\n'; } | LC_ALL=C awk '
+      { LC_ALL=C tr '\000' '\001' || printf '\001\n'; } | LC_ALL=C awk -v mode="${2:-}" '
     # UTF-8 whitespace other than ASCII space, controls and line separators.
     BEGIN { unicode_space = "\302\240|\341\232\200|\342\200[\200-\212\257]|\342\201\237|\343\200\200|\357\273\277" }
     function invalid() { error = "line:" NR; exit }
@@ -50,12 +50,15 @@ read_colima_bundle_project() (
         error = "key:" key
         exit
       }
-      if (key == "COMPOSE_PROJECT_NAME" || key == "DATACORE_LOCAL_COMPOSE_PROJECT") project[key] = value
+      if (key == "COMPOSE_PROJECT_NAME" || key == "DATACORE_LOCAL_COMPOSE_PROJECT" ||
+          key == "DATACORE_COMPOSE_PROJECT" || key == "DATACORE_HOME") settings[key] = value
     }
     END {
       if (error != "") print error
-      else if (project["COMPOSE_PROJECT_NAME"] != "") print "project:" project["COMPOSE_PROJECT_NAME"]
-      else print "project:" project["DATACORE_LOCAL_COMPOSE_PROJECT"]
+      else if (mode == "desktop")
+        print "settings:" settings["COMPOSE_PROJECT_NAME"] "\n" settings["DATACORE_COMPOSE_PROJECT"] "\n" settings["DATACORE_HOME"]
+      else if (settings["COMPOSE_PROJECT_NAME"] != "") print "settings:" settings["COMPOSE_PROJECT_NAME"]
+      else print "settings:" settings["DATACORE_LOCAL_COMPOSE_PROJECT"]
     }
       '
     } 2>/dev/null < "$_env"
@@ -68,7 +71,7 @@ read_colima_bundle_project() (
     key:*) _key=${_result#key:}
       die "[bundle_docker_target_override] $_key in $_env can override the Colima target." \
         "Remove the $_key assignment from that file, then retry." ;;
-    project:*) printf '%s\n' "${_result#project:}" ;;
+    settings:*) printf '%s\n' "${_result#settings:}" ;;
   esac
 )
 
@@ -103,67 +106,137 @@ colima_unavailable() {
     'Run: env -u COLIMA_HOME colima start --profile default --activate=false'
 }
 
-desktop_path_exists() { [ -e "$1" ] || [ -L "$1" ]; }
-
-is_desktop_socket_path() {
-  case "$1" in
-    "$_desktop_socket"|"$_desktop_data/Data/docker.sock"|"$_desktop_data/Data/docker.raw.sock") return 0 ;;
-    *) return 1 ;;
-  esac
-}
-
-has_desktop_context_metadata() {
-  for _name in desktop-linux desktop; do
-    _hash=$(printf '%s' "$_name" | shasum -a 256 2>/dev/null) || return 1
-    if desktop_path_exists "$HOME/.docker/contexts/meta/${_hash%% *}/meta.json"; then return 0; fi
+desktop_realpath() (
+  if command -v realpath >/dev/null 2>&1; then
+    realpath "$1"
+    exit
+  fi
+  # Resolve each parent physically, then follow the final component one hop at a time.
+  _path=$1
+  _hops=0
+  while :; do
+    _parent=$(CDPATH= cd -P "${_path%/*}/" && pwd -P) || exit 1
+    _path="${_parent%/}/${_path##*/}"
+    if [ ! -L "$_path" ]; then
+      [ -e "$_path" ] && printf '%s\n' "$_path"
+      exit
+    fi
+    [ "$_hops" -lt 40 ] || exit 1
+    _link=$(readlink "$_path") || exit 1
+    case "$_link" in /*) _path=$_link ;; *) _path="${_parent%/}/$_link" ;; esac
+    _hops=$((_hops + 1))
   done
-  return 1
-}
+)
 
-docker_desktop_socket() (
-  _system_app=$1
-  _system_socket=$2
-  _desktop_socket="$HOME/.docker/run/docker.sock"
-  _desktop_data="$HOME/Library/Containers/com.docker.docker"
-  if desktop_path_exists "$_desktop_socket"; then
-    printf '%s\n' "$_desktop_socket"
-    exit 0
-  fi
-  if _link=$(readlink "$_system_socket" 2>/dev/null); then
-    case "$_link" in /*) ;; *) _link="${_system_socket%/*}/$_link" ;; esac
-    if ! is_desktop_socket_path "$_link" && _parent=$(cd -P "${_link%/*}" 2>/dev/null && pwd -P); then
-      _link="$_parent/${_link##*/}"
-    fi
-    if is_desktop_socket_path "$_link"; then
-      printf '%s\n' "$_link"
-      exit 0
-    fi
-  fi
+docker_desktop_trace() (
+  _home=$(CDPATH= cd -P "$HOME" && pwd -P) || _home=$HOME
+  _user_socket="$_home/.docker/run/docker.sock"
+  _container_socket="$_home/Library/Containers/com.docker.docker/Data/docker.sock"
+  # Rescan unresolved paths with fs to distinguish absence from permission or I/O failures.
+  bun -e '
+    const fs = require("node:fs");
+    const { createHash } = require("node:crypto");
+    const { isAbsolute, join, resolve } = require("node:path");
+    const [home, physicalHome, app, config, marker, userSocket, containerSocket, systemSocket, ...targets] =
+      process.argv.slice(-11);
+    const container = join(physicalHome, "Library/Containers/com.docker.docker");
+    const names = ["desktop-linux", "desktop"];
+    const hashes = names.map((name) => createHash("sha256").update(name).digest("hex"));
+    const absent = (error) => error.code === "ENOENT" || error.code === "ENOTDIR";
+    const entryAt = (path) => fs.lstatSync(path, { throwIfNoEntry: false });
+    if (entryAt(marker)?.isFile()) process.exit(0);
 
-  _named_context=0
-  _contexts=$(docker context ls --format '{{.Name}}|{{.DockerEndpoint}}' 2>/dev/null) || _contexts=''
-  while IFS='|' read -r _name _endpoint; do
-    case "$_name" in desktop-linux|desktop) _named_context=1 ;; esac
-    case "$_endpoint" in
-      unix://*)
-        _path=${_endpoint#unix://}
-        if is_desktop_socket_path "$_path"; then
-          printf '%s\n' "$_path"
-          exit 0
-        fi ;;
-    esac
-  done <<EOF
-$_contexts
-EOF
-  # A Desktop context can be retargeted. Its name is evidence of installation,
-  # but only a Desktop socket can provide clearance.
-  if [ "$_named_context" = 1 ] || has_desktop_context_metadata ||
-     desktop_path_exists "$_system_app" || desktop_path_exists "$HOME/Applications/Docker.app" ||
-     desktop_path_exists "$_desktop_data"; then
-    printf '%s\n' "$_desktop_socket"
-  else
-    exit 1
-  fi
+    function socketTarget(path, resolved = "") {
+      try {
+        const target = resolved || fs.realpathSync(path);
+        if ((target === userSocket || target.startsWith(container + "/")) &&
+            entryAt(target)?.isSocket()) return target;
+      } catch (error) {
+        if (!absent(error)) throw error;
+      }
+    }
+
+    function hasDesktopContext(config) {
+      const directory = join(config, "contexts/meta");
+      let entries;
+      try {
+        entries = fs.readdirSync(directory, { withFileTypes: true });
+      } catch (error) {
+        if (absent(error)) return false;
+        throw error;
+      }
+      return entries.some((entry) => {
+        if (!entry.isDirectory()) return false;
+        const path = join(directory, entry.name, "meta.json");
+        try {
+          if (!entryAt(path)) return false;
+          if (hashes.includes(entry.name)) return true;
+          const context = JSON.parse(fs.readFileSync(path, "utf8"));
+          if (names.includes(context?.Name)) return true;
+          const endpoint = context?.Endpoints?.docker?.Host;
+          if (typeof endpoint !== "string" || !endpoint.startsWith("unix://")) return false;
+          const socket = endpoint.slice(7).replace(/^~(?=\/)/, () => home);
+          return isAbsolute(socket) && Boolean(socketTarget(socket));
+        } catch (error) {
+          if (error instanceof SyntaxError || absent(error)) return false;
+          throw error;
+        }
+      });
+    }
+
+    const socket = socketTarget(userSocket, targets[0]) ??
+      socketTarget(containerSocket, targets[1]) ?? socketTarget(systemSocket, targets[2]);
+    if (socket) console.log("socket:" + socket);
+    else if ([app, join(home, "Applications/Docker.app"), container].some(entryAt) ||
+        hasDesktopContext(join(home, ".docker")) || (config && hasDesktopContext(resolve(config)))) {
+      console.log("trace");
+    }
+  ' -- "$HOME" "$_home" "$1" "${DOCKER_CONFIG:-}" "$3" "$_user_socket" "$_container_socket" "$2" \
+    "$(desktop_realpath "$_user_socket")" "$(desktop_realpath "$_container_socket")" \
+    "$(desktop_realpath "$2")"
+) 2>/dev/null
+
+desktop_api_check() (
+  _socket=$1
+  _project=$2
+  _bundle=$3
+  _settings=$(read_colima_bundle_project "$_bundle" desktop) || exit 2
+  _response=$(env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl \
+    -q --fail --silent --max-time 5 --noproxy '*' --write-out '\n%{http_code}' \
+    --unix-socket "$_socket" 'http://localhost/containers/json?all=1') || exit 2
+  printf '%s' "$_response" | bun -e '
+    const fs = require("node:fs");
+    const { join, resolve } = require("node:path");
+    const [project, bundle, settings] = process.argv.slice(-3);
+    const [installed, legacy, dataHome] = settings.split("\n");
+    function physicalPath(path) {
+      try { return fs.realpathSync(path); } catch { return path; }
+    }
+    try {
+      // Keep unreadable bundle settings from being mistaken for an absent env file.
+      fs.statSync(join(bundle, ".env"), { throwIfNoEntry: false });
+      const response = fs.readFileSync(0, "utf8");
+      if (!response.endsWith("\n200")) process.exit(2);
+      const containers = JSON.parse(response.slice(0, -4));
+      if (!Array.isArray(containers)) process.exit(2);
+      const activeProject = installed || project;
+      if (!/^[A-Za-z0-9_-]+$/.test(activeProject)) process.exit(2);
+      const projects = new Set([activeProject, "datacore-local"]);
+      if (legacy) projects.add(legacy);
+      const postgres = dataHome && physicalPath(resolve(bundle, dataHome, "postgres"));
+      const conflict = containers.some((container) => {
+        if (typeof container?.Id !== "string" || typeof container.Image !== "string") throw new Error();
+        const mountMatches = postgres && container.Mounts?.some(({ Source }) =>
+          typeof Source === "string" &&
+          physicalPath(Source.replace(/^\/(?:host_mnt|run\/desktop\/mnt\/host)(?=\/)/, "")) === postgres);
+        return projects.has(container.Labels?.["com.docker.compose.project"]) ||
+          /(?:^|\/)datacore-local-(?:runtime|coordinator|gateway)(?=[:@]|$)/.test(container.Image) || mountMatches;
+      });
+      process.exit(conflict ? 10 : 0);
+    } catch {
+      process.exit(2);
+    }
+  ' -- "$_project" "$_bundle" "$_settings" 2>/dev/null
 )
 
 desktop_clearance_recorded() { [ ! -L "$1" ] && [ -f "$1" ]; }
@@ -183,32 +256,28 @@ record_desktop_clearance() (
 
 require_no_desktop_stack() (
   _project=$1
-  _desktop_marker=${2:-${INSTALL_ROOT:-$DATACORE_INSTALL_ROOT}}/.docker-desktop-cleared
+  _root=${2:-${INSTALL_ROOT:-$DATACORE_INSTALL_ROOT}}
+  _bundle=${3:-$_root/current}
+  _desktop_marker=$_root/.docker-desktop-cleared
   select_colima_target
   HOME=$_colima_home
-  DOCKER_CONFIG="$HOME/.docker"
-  export HOME DOCKER_CONFIG
-  _desktop_socket=$(docker_desktop_socket /Applications/Docker.app /var/run/docker.sock) || exit 0
-  set -- --host "unix://$_desktop_socket"
+  export HOME
   _move_guide="https://github.com/david3xu/datacore-install#move-an-existing-macos-install-from-docker-desktop-to-colima"
-  if _desktop_containers=$(docker "$@" ps -a -q \
-    --filter "label=com.docker.compose.project=$_project" 2>/dev/null); then
-    [ -z "$_desktop_containers" ] ||
-      die "[docker_desktop_stack_running] Docker Desktop has Datacore containers for Compose project '$_project'." \
-        "Stop and remove that stack in Docker Desktop without deleting its data. Follow the README move guide: $_move_guide"
-    record_desktop_clearance "$_desktop_marker"
-  elif docker "$@" info >/dev/null 2>&1; then
-    die "[docker_desktop_stack_check_failed] Could not list Datacore containers in Docker Desktop." \
-      "Restore access to the container list and retry. Follow the README move guide: $_move_guide"
-  elif desktop_clearance_recorded "$_desktop_marker"; then
-    exit 0
-  elif [ "${CONFIRM_NO_DOCKER_DESKTOP_STACK:-0}" = 1 ]; then
-    record_desktop_clearance "$_desktop_marker"
-  else
-    die "[docker_desktop_unverified] Docker Desktop is installed or configured, but its daemon is unreachable." \
-      "Open Docker Desktop once so Datacore can verify there are no Datacore containers. If present, remove them without deleting data. Follow the README move guide: $_move_guide" \
-      "If you already removed the Datacore containers from Docker Desktop or uninstalled Docker Desktop, re-run with --confirm-no-docker-desktop-stack."
+  if _trace=$(docker_desktop_trace /Applications/Docker.app /var/run/docker.sock "$_desktop_marker"); then
+    case "$_trace" in
+      '') exit 0 ;;
+      socket:*)
+        if desktop_api_check "${_trace#socket:}" "$_project" "$_bundle"; then
+          record_desktop_clearance "$_desktop_marker"
+          exit $?
+        elif [ "$?" = 10 ]; then
+          die "[docker_desktop_unverified] [docker_desktop_stack_running] Docker Desktop has Datacore containers." \
+            "Stop and remove that stack in Docker Desktop without deleting its data. Follow the README move guide: $_move_guide"
+        fi ;;
+    esac
   fi
+  die "[docker_desktop_unverified] Could not verify that Docker Desktop has zero Datacore containers." \
+    "Open Docker Desktop so Datacore can verify the container list, then retry. Follow the README move guide: $_move_guide"
 )
 
 ensure_colima_runtime() {

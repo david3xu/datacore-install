@@ -29,7 +29,6 @@ C="$ROOT/current"
 # than letting each one fall back to ~/.datacore. Without this, `datacore uninstall` run from an
 # install in a non-default location would target the default location instead.
 DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
-CONFIRM_NO_DOCKER_DESKTOP_STACK=0
 
 # The bundle's scripts resolve their compose project from DATACORE_LOCAL_COMPOSE_PROJECT and default
 # it to "datacore-local". An install created with a different project name would otherwise have its
@@ -99,7 +98,7 @@ run_installer() {
   command -v curl >/dev/null 2>&1 || die "curl is needed to fetch the installer."
   case "$#:${1:-}" in
     0:|1:--confirm-no-docker-desktop-stack) ;;
-    *) die "Usage: datacore update [--confirm-no-docker-desktop-stack]" ;;
+    *) die "Usage: datacore update" ;;
   esac
   DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
   printf 'Fetching the installer from %s\n\n' "$INSTALLER_URL"
@@ -160,7 +159,6 @@ with_colima() {
 
 start_stack() {
   if [ "${1:-}" = --confirm-no-docker-desktop-stack ]; then
-    CONFIRM_NO_DOCKER_DESKTOP_STACK=1
     shift
   fi
   with_colima start run_bundle_script start start-datacore-local.sh "$@"
@@ -174,7 +172,7 @@ Usage: datacore <verb> [args...]
 
 Running the stack:
   status      show running state and enabled features
-  start       start the Datacore stack [--confirm-no-docker-desktop-stack]
+  start       start the Datacore stack
   stop        stop the Datacore stack
   logs        tail component logs (pass -f to follow)
 
@@ -188,8 +186,8 @@ Data:
   restore     restore from a backup
 
 Lifecycle:
-  update      upgrade in place or retry a failed update [--confirm-no-docker-desktop-stack]
-  recover     recover an interrupted update [--restore-backup] [--confirm-no-docker-desktop-stack]
+  update      upgrade in place or retry a failed update
+  recover     recover an interrupted update [--restore-backup]
   uninstall   remove containers, AI client entries, the login agent and the install
               (--purge-data also deletes your data, --purge-images the loaded images)
 
@@ -213,7 +211,6 @@ EOF
 
 verb="${1:-}"
 [ $# -gt 0 ] && shift
-CONFIRM_NO_DOCKER_DESKTOP_STACK=0
 
 case "$verb" in
   ''|-h|--help) usage ;;
@@ -253,7 +250,7 @@ EOF
   update)    run_installer "$@" ;;
   recover)
     case "${1:-}" in
-      -h|--help) printf 'Usage: datacore recover [--restore-backup] [--confirm-no-docker-desktop-stack]\n'; exit 0 ;;
+      -h|--help) printf 'Usage: datacore recover [--restore-backup]\n'; exit 0 ;;
     esac
     with_install_lock recover run_lib_script update-recovery.sh "$@"
     ;;

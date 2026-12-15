@@ -479,12 +479,12 @@ finish_update_recovery() {
 recover_main() {
   set -eu
   RECOVERY_OPTION=''
-  CONFIRM_NO_DOCKER_DESKTOP_STACK=0
+  _legacy_confirmation=0
   for _recover_arg do
-    case "$_recover_arg:$RECOVERY_OPTION:$CONFIRM_NO_DOCKER_DESKTOP_STACK" in
+    case "$_recover_arg:$RECOVERY_OPTION:$_legacy_confirmation" in
       --restore-backup::*) RECOVERY_OPTION=--restore-backup ;;
-      --confirm-no-docker-desktop-stack:*:0) CONFIRM_NO_DOCKER_DESKTOP_STACK=1 ;;
-      *) printf 'Usage: datacore recover [--restore-backup] [--confirm-no-docker-desktop-stack]\n' >&2; exit 2 ;;
+      --confirm-no-docker-desktop-stack:*:0) _legacy_confirmation=1 ;;
+      *) printf 'Usage: datacore recover [--restore-backup]\n' >&2; exit 2 ;;
     esac
   done
   INSTALL_ROOT=$DATACORE_INSTALL_ROOT
