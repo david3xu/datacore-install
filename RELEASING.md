@@ -17,17 +17,54 @@ them until its published assets actually carry them.
 Ship the database-aware installer with 0.1.97. Runtime 0.1.96 enforces the migration ledger, so it
 cannot start on a database that has committed migrations 007 (run alarms) and 008 (bridge readiness).
 When changing the bundle updater or its Compose commands, verify the installer still prevents the
-bundle's internal rollback from restarting the previous stack before the database restore. The
-stubbed install-flow suite covers the restore order and the failure path.
+bundle's internal rollback from restarting the previous stack before the database restore. Publish
+the updated `datacore` and `update-recovery.sh` assets together with the 0.1.97 bundle. The installer
+requires both before starting an update with existing data.
 
 Use this text in the Datacore 0.1.97 release notes.
 
-> Local Edition updates now save a pre-update backup of the database and Coordinator configuration.
-> If startup fails, the installer restores that backup before restarting and verifying the previous
-> release. This lets Runtime 0.1.96 start again even if 0.1.97 committed migrations 007 and 008. If
-> the restore fails, the stack stays stopped and the installer prints the backup path and a manual
-> restore command. The installer keeps the last three pre-update backups and skips the backup on a
-> fresh install with no PostgreSQL data directory.
+> Local Edition updates and same-version reinstalls now snapshot the database and Coordinator
+> configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
+> with no data skips the snapshot. If a candidate may have migrated the database and startup
+> fails, the installer stops it and verifies the extracted snapshot before swapping data
+> directories. It checks that the previous release starts and reports where the displaced data
+> was kept. If the update is interrupted, `datacore recover` uses the recorded phase to restart
+> the previous version, complete a rollback, or keep a candidate that already passed readiness.
+> The command wrapper and macOS login agent block starts while recovery is pending. The installer
+> retains the three most recent pre-update archives.
+
+### Datacore 0.1.97 bundle handoff
+
+In `deploy/local-edition/support/launchd/start-datacore-local-login.ts`, resolve the install root
+from `env.DATACORE_INSTALL_ROOT` when supplied. Otherwise derive it from the lexical bundle path.
+For `<root>/current` or a bundle directly under `<root>`, use its parent. For
+`<root>/versions/<bundle>`, use the parent of `versions`. Preserve the lexical `current`
+component when determining the root so symlinked version directories work.
+
+Before resolving Docker or starting Colima, use
+`lstatSync(join(root, ".pre-update-backup"), { throwIfNoEntry: false })`. A returned stat,
+including a dangling symlink or a marker in the `candidate-ready` phase, must log the message
+below and return exit code 1. Let other filesystem errors abort startup.
+
+```text
+[rollback_recovery_pending] An interrupted Datacore update requires recovery.
+Run: datacore recover
+```
+
+Repeat the check after `waitForDocker` and immediately before launching. For installer-managed
+installs, run `<root>/bin/datacore start` with `DATACORE_INSTALL_ROOT` set to that root. The wrapper
+takes the install lock and checks the marker under the lock, closing the race between the
+launcher check and an update. Use the direct bundle start only for standalone bundles that have no
+installer wrapper or explicit installer root. When an explicit installer root lacks its wrapper,
+return an error asking the user to repair the installed command.
+
+In `support/launchd/install-macos-login-agent.ts`, pass the resolved installer root into the plist
+when it invokes the launcher. Add optional `installRoot` to `LaunchAgentOptions` and emit the
+XML-escaped `DATACORE_INSTALL_ROOT` beside `PATH` in
+`support/clients/config-files.ts`. The installer already supplies the correct root to the agent
+installation command. In bundle tests, verify a pending marker causes zero Docker, Colima, and
+start calls, a marker created during the Docker wait prevents the final start, and a custom
+installer root uses its own wrapper and marker.
 
 ## Why it is a script
 

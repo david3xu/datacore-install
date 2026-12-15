@@ -163,10 +163,10 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIn("Runtime exception before checks", logs[0].read_text())
 
-    def prepare_upgrade(self):
+    def prepare_upgrade(self, previous_version="0.1.96", candidate_version="0.1.97"):
         root = self.home / "install"
-        previous = root / "versions" / "datacore-local-edition-0.1.96"
-        target = self.home / "datacore-local-edition-0.1.97"
+        previous = root / "versions" / f"datacore-local-edition-{previous_version}"
+        target = self.home / f"datacore-local-edition-{candidate_version}"
         data = self.home / "custom data"
         for directory in (previous / "images", target, data / "postgres", data / "coordinator"):
             directory.mkdir(parents=True)
@@ -175,6 +175,8 @@ class InstallFlowTests(unittest.TestCase):
         (data / ".last-good-bundle").write_text(f"{previous.resolve()}\n")
         (data / "postgres/ledger").write_text("006\n")
         (data / "coordinator/executors.json").write_text("previous executors\n")
+        (data / "local-user-file").write_text("unlisted durable data\n")
+        (self.home / "stack-state").write_text("old running\n")
         (previous / "images/runtime.tar").touch()
         for bundle, port in ((previous, 43123), (target, 43124)):
             (bundle / ".env").write_text(f'DATACORE_HOME="{data}"\nDATACORE_HTTP_PORT={port}\n')
@@ -184,6 +186,32 @@ class InstallFlowTests(unittest.TestCase):
             path.chmod(0o755)
 
         executable(self.home / "curl", 'case "$*" in */health) exit 0;; *) exit 97;; esac\n')
+        executable(self.home / "bun", 'exec node "$@"\n')
+        executable(self.home / "tar", """
+            case "$1" in
+              -czf)
+                test "$(cat "$HOME/stack-state")" = stopped
+                echo backup >> "$HOME/calls" ;;
+              -xpzf)
+                test "$(cat "$HOME/stack-state")" = stopped
+                test "$4" != "$TEST_DATA"
+                echo extract >> "$HOME/calls"
+                if [ "${FAIL_RESTORE:-0}" = 1 ]; then
+                  printf 'partial extraction\n' > "$4/partial"
+                  exit 1
+                fi ;;
+            esac
+            exec /usr/bin/tar "$@"
+        """)
+        executable(self.home / "launchctl", """
+            case "$1" in
+              bootout) rm -f "$HOME/login-loaded" ;;
+              print) test -f "$HOME/login-loaded" ;;
+              list) if [ -f "$HOME/login-loaded" ]; then echo com.datacore.local-edition; fi ;;
+              bootstrap) test ! -e "$HOME/install/.pre-update-backup"; touch "$HOME/login-loaded" ;;
+              *) exit 99 ;;
+            esac
+        """)
         executable(self.home / "docker", """
             case "$1" in
               load)
@@ -195,41 +223,45 @@ class InstallFlowTests(unittest.TestCase):
             if [ "${1:-}" = run ]; then
               bundle=$(cat "$HOME/compose-source")
             else
-              bundle=$(basename "$PWD")
+              bundle=$PWD
             fi
             case "$bundle" in
-              *0.1.96) echo 'unsafe previous stack start' >> "$HOME/calls"; exit 96 ;;
-              *0.1.97)
+              "$TEST_PREVIOUS") echo 'unsafe previous stack start' >> "$HOME/calls"; exit 96 ;;
+              *)
+                test "$(cat "$HOME/stack-state")" = stopped
                 echo 'candidate start and migrate' >> "$HOME/calls"
+                echo 'candidate running' > "$HOME/stack-state"
                 echo 008 > "$TEST_DATA/postgres/ledger"
                 echo 'candidate executors' > "$TEST_DATA/coordinator/executors.json" ;;
-              *) exit 97 ;;
             esac
         """)
         (self.home / "docker-compose").symlink_to("docker")
         executable(previous / "backup-datacore-local.sh", """
-            test "$(cd -P "$HOME/install/current" && pwd)" = "$PWD"
-            echo backup >> "$HOME/calls"
-            tar -czf "$1" -C "$TEST_DATA" postgres coordinator
+            /usr/bin/tar -czf "$1" -C "$TEST_DATA" postgres
+            echo 'unexpected old backup helper restart' >> "$HOME/calls"
+            echo 'old running' > "$HOME/stack-state"
         """)
         executable(previous / "restore-datacore-local.sh", """
-            test "$(cat "$TEST_DATA/postgres/ledger")" = 008
-            test "$(cat "$HOME/stack-state")" = stopped
-            echo restore >> "$HOME/calls"
-            if [ "${FAIL_RESTORE:-0}" = 1 ]; then exit 1; fi
-            tar -xzf "$1" -C "$TEST_DATA"
+            echo 'unexpected bundle restore' >> "$HOME/calls"
+            exit 99
+        """)
+        executable(previous / "stop-datacore-local.sh", """
+            echo 'stop previous' >> "$HOME/calls"
+            echo stopped > "$HOME/stack-state"
         """)
         executable(previous / "start-datacore-local.sh", """
             test "$(cd -P "$HOME/install/current" && pwd)" = "$PWD"
             test "$(cat "$TEST_DATA/postgres/ledger")" = 006
             test "$(cat "$TEST_DATA/coordinator/executors.json")" = 'previous executors'
             echo 'start previous' >> "$HOME/calls"
+            echo 'old running' > "$HOME/stack-state"
         """)
         executable(previous / "doctor.sh",
                    'echo "previous doctor" >> "$HOME/calls"\n'
+                   'if [ "${FAIL_PREVIOUS_READY:-0}" = 1 ]; then exit 1; fi\n'
                    f'printf "%s" {shlex.quote(HEALTHY)}\n')
         executable(target / "stop-datacore-local.sh", """
-            echo stop >> "$HOME/calls"
+            echo 'stop candidate' >> "$HOME/calls"
             echo stopped > "$HOME/stack-state"
         """)
         executable(target / "update-datacore-local.sh", """
@@ -237,9 +269,16 @@ class InstallFlowTests(unittest.TestCase):
             root="$HOME/install"
             snapshot="$TEST_DATA/.last-good-bundle"
             test "$(cat "$snapshot")" = "$1"
-            archive=$(sed -n '1p' "$root/.pre-update-backup")
+            archive=$(sed -n '6p' "$root/.pre-update-backup")
             test -s "$archive"
             if [ "${FAIL_BEFORE_START:-0}" = 1 ]; then exit 1; fi
+            crash_at() {
+              if [ "${CRASH_AT:-}" = "$1" ]; then
+                kill -KILL "$TEST_INSTALL_PID"
+                exit 99
+              fi
+            }
+            crash_at backup-taken
             compose() (
               bundle=$1
               shift
@@ -249,13 +288,14 @@ class InstallFlowTests(unittest.TestCase):
                 fallback)
                   mkdir -p "$HOME/compose workspace"
                   cp "$bundle/.env" "$HOME/compose workspace/.env"
-                  basename "$bundle" > "$HOME/compose-source"
+                  printf '%s\n' "$bundle" > "$HOME/compose-source"
                   docker run --rm --entrypoint /docker-compose -v socket:socket \
                     -v "$HOME/compose workspace:/workspace" -w /workspace docker/compose-bin \
                     -p test -f docker-compose.yml "$@" ;;
               esac
             )
             compose "$PWD" up -d --pull never postgres runtime
+            crash_at candidate-launching
             if [ -n "${TEST_TMPDIR_LINK:-}" ]; then rm "$TEST_TMPDIR_LINK"; fi
             if [ "${FAIL_BEFORE_GATE:-0}" = 1 ] || ! sh -eu "$DATACORE_LOCAL_EDITION_STARTUP_GATE"; then
               # Mirror the bundle's own rollback before the outer installer has control again.
@@ -263,31 +303,46 @@ class InstallFlowTests(unittest.TestCase):
               if compose "$1" up -d --pull never --remove-orphans; then exit 95; fi
               exit 1
             fi
+            crash_at candidate-ready
             printf 'commit\n' >> "$HOME/calls"
             printf '%s\n' "$PWD" > "$snapshot"
+            crash_at committed
         """)
         return root, previous, target, data, executable
 
     def run_transactional_startup(self, fixture, report, setup="", *, tmpdir=None):
-        _, _, target, _, executable = fixture
+        _, previous, target, _, executable = fixture
         executable(target / "doctor.sh", 'echo "candidate doctor" >> "$HOME/calls"\n'
                    f'printf "%s" {shlex.quote(report)}\nexit 1\n')
         self.pack_bundle(target)
         return shell(self.installer_with_local_bundle() + """
             PATH="$HOME:$PATH"; export PATH
             TEST_DATA="$HOME/custom data"; export TEST_DATA
+            TEST_INSTALL_PID=$$; export TEST_INSTALL_PID
             COMPOSE_MODE=plugin; export COMPOSE_MODE
-            detect_platform() { :; }
+            detect_platform() { PLATFORM_OS=${TEST_PLATFORM:-linux}; }
             ensure_container_runtime() { :; }
             ensure_bun() { :; }
             accept_eula() { :; }
-            install_command() { :; }
+            install_command() {
+              mkdir -p "$BIN_DIR/lib"
+              cp datacore "$BIN_DIR/datacore"
+              chmod +x "$BIN_DIR/datacore"
+              cp lib/update-recovery.sh "$BIN_DIR/lib/"
+            }
             lean_workers() { :; }
             register_clients() { :; }
             install_login_agent() { :; }
             summarise_projects() { :; }
             print_summary() { :; }
-        """ + setup + '\nmain "$@"\n', self.home, tmpdir=tmpdir)
+        """ + f"export TEST_PREVIOUS={shlex.quote(str(previous.resolve()))}\n" +
+            setup + '\nmain "$@"\n', self.home, tmpdir=tmpdir)
+
+    def run_recovery_cli(self, *args):
+        return shell('''
+            PATH="$HOME:$PATH"; export PATH
+            TEST_DATA="$HOME/custom data"; export TEST_DATA
+            "$HOME/install/bin/datacore" ''' + shlex.join(args), self.home)
 
     def test_outer_doctor_failure_restores_before_starting_previous_version(self):
         original_home = self.home
@@ -299,22 +354,27 @@ class InstallFlowTests(unittest.TestCase):
                 result = self.run_transactional_startup(fixture, BLOCKING, f"COMPOSE_MODE={mode}")
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("health checks did not pass", result.stderr)
-                self.assertIn("Rollback restored the database and verified", result.stderr)
+                self.assertIn("Rollback restored the database and verified", result.stdout)
                 self.assertEqual((self.home / "calls").read_text().splitlines(), [
-                    "backup", "candidate start and migrate", "candidate doctor", "stop", "restore",
+                    "stop previous", "backup", "candidate start and migrate", "candidate doctor",
+                    "stop candidate", "extract",
                     "load previous image", "start previous", "previous doctor",
                 ])
                 self.assertEqual((root / "current").resolve(), previous.resolve())
                 self.assertEqual((data / ".last-good-bundle").read_text().strip(), str(previous.resolve()))
                 self.assertFalse((root / ".pre-update-backup").exists())
+                displaced = next(data.parent.glob(f"{data.name}.recovery-*/displaced"))
+                self.assertIn(str(displaced.resolve()), result.stdout)
+                self.assertEqual((displaced / "postgres/ledger").read_text(), "008\n")
+                self.assertEqual((data / "local-user-file").read_text(), "unlisted durable data\n")
 
     def test_failure_before_the_startup_callback_also_restores_the_migrated_database(self):
         fixture = self.prepare_upgrade()
         result = self.run_transactional_startup(fixture, MISSING_CLI, "export FAIL_BEFORE_GATE=1")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Rollback restored the database and verified", result.stderr)
+        self.assertIn("Rollback restored the database and verified", result.stdout)
         self.assertEqual((self.home / "calls").read_text().splitlines(), [
-            "backup", "candidate start and migrate", "stop", "restore",
+            "stop previous", "backup", "candidate start and migrate", "stop candidate", "extract",
             "load previous image", "start previous", "previous doctor",
         ])
 
@@ -331,9 +391,10 @@ class InstallFlowTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("health checks did not pass", result.stderr)
-        self.assertIn("Rollback restored the database and verified", result.stderr)
+        self.assertIn("Rollback restored the database and verified", result.stdout)
         self.assertEqual((self.home / "calls").read_text().splitlines(), [
-            "backup", "candidate start and migrate", "candidate doctor", "stop", "restore",
+            "stop previous", "backup", "candidate start and migrate", "candidate doctor",
+            "stop candidate", "extract",
             "load previous image", "start previous", "previous doctor",
         ])
         self.assertEqual((root / "current").resolve(), previous.resolve())
@@ -345,13 +406,15 @@ class InstallFlowTests(unittest.TestCase):
         root, previous, _, data, _ = fixture
         result = self.run_transactional_startup(fixture, MISSING_CLI, "export FAIL_BEFORE_START=1")
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("failed before starting the new version", result.stderr)
-        self.assertEqual((self.home / "calls").read_text().splitlines(), ["backup"])
+        self.assertIn("The candidate never launched", result.stdout)
+        self.assertEqual((self.home / "calls").read_text().splitlines(), [
+            "stop previous", "backup", "load previous image", "start previous", "previous doctor",
+        ])
         self.assertEqual((root / "current").resolve(), previous.resolve())
         self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
         self.assertFalse((root / ".pre-update-backup").exists())
 
-    def test_restore_failure_stops_and_names_the_archive_and_manual_restore(self):
+    def test_restore_extraction_failure_leaves_live_data_intact_and_recover_can_retry(self):
         fixture = self.prepare_upgrade()
         root, previous, target, data, _ = fixture
         result = self.run_transactional_startup(fixture, BLOCKING, "export FAIL_RESTORE=1")
@@ -359,22 +422,22 @@ class InstallFlowTests(unittest.TestCase):
         archive = next((root / "backups").glob("pre-update-*/backup.tar.gz"))
         self.assertIn("[rollback_restore_failed]", result.stderr)
         self.assertIn(f"Pre-update backup: {archive.resolve()}", result.stderr)
-        self.assertIn(f"{previous.resolve()}/restore-datacore-local.sh", result.stderr)
+        self.assertIn("Retry with: datacore recover", result.stderr)
         self.assertEqual((self.home / "calls").read_text().splitlines(), [
-            "backup", "candidate start and migrate", "candidate doctor", "stop", "restore",
+            "stop previous", "backup", "candidate start and migrate", "candidate doctor",
+            "stop candidate", "extract",
         ])
         self.assertEqual((self.home / "stack-state").read_text(), "stopped\n")
         self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
+        self.assertEqual((data / "coordinator/executors.json").read_text(), "candidate executors\n")
+        self.assertFalse((data / "partial").exists())
         self.assertEqual((root / "current").resolve().name, target.name)
         state = root / ".pre-update-backup"
-        self.assertEqual(state.read_text().splitlines(), [str(archive.resolve()), str(previous.resolve())])
+        self.assertEqual(state.read_text().splitlines()[0], "candidate-launching")
         retry = self.run_transactional_startup(fixture, MISSING_CLI)
         self.assertEqual(retry.returncode, 1, retry.stderr)
-        self.assertIn("[rollback_restore_pending]", retry.stderr)
-
-        manual_command = "\n".join(line.strip() for line in result.stderr.splitlines()
-                                   if line.startswith(("  PATH=", "  ln -sfn", "  rm -f")))
-        manual = shell('export TEST_DATA="$HOME/custom data"\n' + manual_command, self.home)
+        self.assertIn("[rollback_recovery_pending]", retry.stderr)
+        manual = self.run_recovery_cli("recover")
         self.assertEqual(manual.returncode, 0, manual.stderr)
         self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
         self.assertEqual((root / "current").resolve(), previous.resolve())
@@ -387,12 +450,12 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("1 optional worker CLI not installed", result.stdout)
         self.assertEqual((self.home / "calls").read_text().splitlines(), [
-            "backup", "candidate start and migrate", "candidate doctor", "commit",
+            "stop previous", "backup", "candidate start and migrate", "candidate doctor", "commit",
         ])
         archive = next((root / "backups").glob("pre-update-*/backup.tar.gz"))
         with tarfile.open(archive) as backup:
-            self.assertEqual(backup.extractfile("postgres/ledger").read(), b"006\n")
-            self.assertEqual(backup.extractfile("coordinator/executors.json").read(), b"previous executors\n")
+            self.assertEqual(backup.extractfile("./postgres/ledger").read(), b"006\n")
+            self.assertEqual(backup.extractfile("./coordinator/executors.json").read(), b"previous executors\n")
         installed = (root / "versions" / target.name).resolve()
         self.assertEqual((root / "current").resolve(), installed)
         self.assertEqual((data / ".last-good-bundle").read_text().strip(), str(installed))
@@ -413,6 +476,27 @@ class InstallFlowTests(unittest.TestCase):
         self.assertFalse((self.home / "calls").exists())
         self.assertEqual((root / "current").resolve(), previous.resolve())
 
+    def test_update_refuses_backup_while_postgres_still_has_a_writer(self):
+        fixture = self.prepare_upgrade()
+        root, previous, _, data, _ = fixture
+        (data / "postgres/postmaster.pid").write_text("fixture writer\n")
+        result = self.run_transactional_startup(fixture, MISSING_CLI)
+        self.assertIn("[update_backup_failed]", result.stderr)
+        self.assertIn("postmaster.pid", result.stderr)
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["stop previous"])
+        self.assertEqual((root / "current").resolve(), previous.resolve())
+        self.assertFalse(list((root / "backups").glob("pre-update-*/backup.tar.gz")))
+
+    def test_update_refuses_to_snapshot_another_compose_project(self):
+        fixture = self.prepare_upgrade()
+        root, previous, _, _, _ = fixture
+        with (previous / ".env").open("a") as config:
+            config.write("COMPOSE_PROJECT_NAME=existing-project\n")
+        result = self.run_transactional_startup(fixture, MISSING_CLI, "DATACORE_COMPOSE_PROJECT=wrong-project; COMPOSE_PROJECT=wrong-project")
+        self.assertIn("The previous stack uses Compose project existing-project", result.stderr)
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse((root / ".pre-update-backup").exists())
+
     def test_retention_keeps_active_and_two_latest_pre_update_backups(self):
         fixture = self.prepare_upgrade()
         root, _, _, _, _ = fixture
@@ -428,11 +512,121 @@ class InstallFlowTests(unittest.TestCase):
             old_archives.append(archive)
         result = self.run_transactional_startup(fixture, BLOCKING)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("Rollback restored the database and verified", result.stderr)
+        self.assertIn("Rollback restored the database and verified", result.stdout)
         retained = set(backup_root.glob("pre-update-*/backup.tar.gz"))
         self.assertEqual(retained.intersection(old_archives), set(old_archives[-2:]))
         self.assertEqual(len(retained), 3)
         self.assertTrue((backup_root / "manual.tar.gz").exists())
+
+    def test_crashes_recover_by_phase_and_keep_writes_after_readiness(self):
+        original_home = self.home
+        for phase in ("backup-taken", "candidate-launching", "candidate-ready", "committed"):
+            with self.subTest(phase=phase):
+                self.home = original_home / phase
+                fixture = self.prepare_upgrade()
+                root, previous, target, data, _ = fixture
+                result = self.run_transactional_startup(fixture, MISSING_CLI, f"export CRASH_AT={phase}")
+                self.assertEqual(result.returncode, -9, result.stderr)
+                marker = root / ".pre-update-backup"
+                expected_phase = "candidate-ready" if phase == "committed" else phase
+                self.assertEqual(marker.read_text().splitlines()[0], expected_phase)
+                if expected_phase == "candidate-ready":
+                    (data / "postgres/ledger").write_text("008 plus acknowledged writes\n")
+                busy = self.run_recovery_cli("recover")
+                self.assertIn("[install_busy]", busy.stderr)
+                (root / ".install-lock").rmdir()
+                recovered = self.run_recovery_cli("recover")
+                self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+                calls = (self.home / "calls").read_text().splitlines()
+                self.assertEqual("extract" in calls, phase == "candidate-launching")
+                if expected_phase == "candidate-ready":
+                    self.assertIn("passed readiness and remains current", recovered.stdout)
+                    self.assertEqual((root / "current").resolve().name, target.name)
+                    self.assertEqual((data / "postgres/ledger").read_text(), "008 plus acknowledged writes\n")
+                    self.assertEqual((data / ".last-good-bundle").read_text().strip(), str((root / "current").resolve()))
+                    self.assertNotIn("start previous", calls)
+                else:
+                    if phase == "backup-taken":
+                        self.assertIn("The candidate never launched", recovered.stdout)
+                    self.assertEqual((root / "current").resolve(), previous.resolve())
+                    self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+                    self.assertIn("start previous", calls)
+                self.assertFalse(marker.exists())
+
+    def test_crash_between_renames_keeps_displaced_data_and_resumes_the_swap(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, data, executable = fixture
+        executable(self.home / "bun", """
+            node "$@"
+            case "${DATACORE_RENAME_DESTINATION:-}" in
+              */displaced) kill -KILL "$TEST_INSTALL_PID" ;;
+            esac
+        """)
+        result = self.run_transactional_startup(fixture, BLOCKING)
+        self.assertEqual(result.returncode, -9, result.stderr)
+        self.assertFalse(data.exists())
+        saved = next(data.parent.glob(f"{data.name}.recovery-*/displaced"))
+        self.assertEqual((saved / "postgres/ledger").read_text(), "008\n")
+        self.assertIn(str(saved.resolve()), result.stdout)
+        (root / ".install-lock").rmdir()
+        recovered = self.run_recovery_cli("recover")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+        self.assertEqual((saved / "postgres/ledger").read_text(), "008\n")
+        self.assertEqual((self.home / "calls").read_text().splitlines().count("extract"), 1)
+
+    def test_macos_login_agent_is_disarmed_while_recovery_is_pending(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, data, _ = fixture
+        plist = self.home / "Library/LaunchAgents/com.datacore.local-edition.plist"
+        plist.parent.mkdir(parents=True)
+        plist.write_text("fixture login configuration")
+        loaded = self.home / "login-loaded"
+        loaded.touch()
+        result = self.run_transactional_startup(fixture, BLOCKING, "export TEST_PLATFORM=macos FAIL_RESTORE=1")
+        self.assertIn("[rollback_restore_failed]", result.stderr)
+        self.assertTrue((root / ".pre-update-backup").exists())
+        self.assertFalse(plist.exists(), "next login must not find a launchd plist")
+        self.assertFalse(loaded.exists(), "the currently loaded launchd job must be booted out")
+        self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
+        result = self.run_recovery_cli("recover")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(loaded.exists())
+        self.assertEqual(plist.read_text(), "fixture login configuration")
+
+    def test_previous_readiness_failure_keeps_recovery_pending_and_retains_displaced_data(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, data, _ = fixture
+        result = self.run_transactional_startup(fixture, BLOCKING, "export FAIL_PREVIOUS_READY=1")
+        self.assertIn("[rollback_readiness_failed]", result.stderr)
+        self.assertEqual((root / ".pre-update-backup").read_text().splitlines()[0], "previous-starting")
+        self.assertEqual((self.home / "stack-state").read_text(), "stopped\n")
+        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+        saved = next(data.parent.glob(f"{data.name}.recovery-*/displaced"))
+        self.assertEqual((saved / "postgres/ledger").read_text(), "008\n")
+        recovered = self.run_recovery_cli("recover")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout + recovered.stderr)
+        self.assertEqual((self.home / "calls").read_text().splitlines().count("extract"), 1)
+
+    def test_same_version_reinstall_backs_up_and_preserves_the_previous_bundle(self):
+        fixture = self.prepare_upgrade(candidate_version="0.1.96")
+        root, previous, _, data, _ = fixture
+        result = self.run_transactional_startup(fixture, BLOCKING)
+        self.assertIn("Rollback restored the database and verified", result.stdout)
+        self.assertEqual((root / "current").resolve(), previous.resolve())
+        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+        self.assertTrue(list((root / "backups").glob("pre-update-*/backup.tar.gz")))
+        self.assertTrue((previous / "images/runtime.tar").exists())
+
+    def test_upgrade_from_0195_captures_coordinator_config_omitted_by_legacy_backup(self):
+        fixture = self.prepare_upgrade(previous_version="0.1.95")
+        root, _, _, data, _ = fixture
+        result = self.run_transactional_startup(fixture, BLOCKING)
+        self.assertIn("Rollback restored the database and verified", result.stdout)
+        archive = next((root / "backups").glob("pre-update-*/backup.tar.gz"))
+        with tarfile.open(archive) as backup:
+            self.assertEqual(backup.extractfile("./coordinator/executors.json").read(), b"previous executors\n")
+        self.assertEqual((data / "coordinator/executors.json").read_text(), "previous executors\n")
 
     def pack_bundle(self, target):
         archive = target.parent / "datacore-local-edition-arm64.tar.gz"
@@ -556,7 +750,7 @@ backup_before_update
 start_stack
 """, self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Skipping the pre-update backup because no PostgreSQL data directory exists", result.stdout)
+        self.assertIn("Skipping the pre-update backup because the install has no existing data", result.stdout)
         self.assertFalse((self.home / "install/backups").exists())
         self.assertEqual((self.home / "calls").read_text().splitlines(), ["callback"])
 
@@ -773,9 +967,9 @@ raise SystemExit(37)
         result = shell(
             "ok() { :; }; info() { :; }; warn() { :; }; die() { exit 1; }\n"
             "uname() { case \"$1\" in -s) echo Darwin ;; -m) echo arm64 ;; esac; }\n"
-            "launchctl() { return 0; }\n" + function("detect_platform") + "\n" +
+            "launchctl() { return 0; }; check_recovery_pending() { :; }\n" + function("detect_platform") + "\n" +
             function("install_login_agent") + "\n" +
-            f"BUNDLE_DIR={shlex.quote(str(bundle))}\nBIN_DIR=$HOME/bin\n"
+            f"BUNDLE_DIR={shlex.quote(str(bundle))}\nBIN_DIR=$HOME/bin\nINSTALL_ROOT=$HOME/install\n"
             "detect_platform\ninstall_login_agent", self.home,
         )
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -80,20 +80,32 @@ result from the helper's exit code. Restart Claude Desktop after the merge succe
 
 ## Update and rollback
 
-Starting with the 0.1.97 installer, `datacore update` checks for free disk space and saves a
-pre-update backup before starting a new version. The backup uses the existing `datacore backup`
-mechanism, which briefly stops services and saves the database, other local data, and the
-Coordinator configuration included by the installed bundle. A fresh install skips this step
-when its PostgreSQL data directory is absent, and the installer reports the skip. The installer
-keeps the three most recent pre-update backups under `<install-root>/backups/` and preserves
-the archive used by the current update.
+Starting with the 0.1.97 installer, an update checks free space, stops the previous stack, and
+snapshots its data and Coordinator configuration. The previous stack stays stopped as the
+candidate takes over. Same-version reinstalls use the same backup path. A fresh install with
+no data skips the backup. The installer keeps the three most recent pre-update archives under
+`<install-root>/backups/`, including the archive in use.
 
-If the new stack fails during startup, the installer stops it, restores the pre-update archive,
-then starts the previous version and checks readiness. A rollback returns the database to the
-snapshot taken before the update. If the restore fails, `[rollback_restore_failed]` gives the
-archive path and a manual restore command. The stack stays stopped, and subsequent installer
-runs report the pending recovery until the manual restore succeeds. After recovery, `datacore
-start` starts the previous version.
+If an update is interrupted, run `datacore recover`. The installer records each startup phase
+on disk and uses it to decide what to do.
+
+| Last recorded phase | Recovery action |
+| --- | --- |
+| Preparing or backup taken | The candidate never launched. Start the previous version with its existing data. |
+| Candidate launching | The candidate may have migrated the database and never passed readiness. Stop it, verify and stage the backup, then restore and check the previous version. |
+| Candidate ready | The candidate passed readiness. Keep it current, preserve its data, and clear the marker. Use `datacore start` if it is stopped. |
+
+Restore verifies the archive and extracts it beside the live data before moving anything. It then
+renames the live directory aside and puts the verified copy in its place. The displaced data stays
+at the reported `<data-home>.recovery-*/displaced` path. You can remove that copy after the previous
+version passes readiness and you have reviewed what to keep. These directories are retained
+separately from archive rotation.
+
+While recovery is pending, commands that can start services report `[rollback_recovery_pending]`
+and the macOS login agent is disarmed. If recovery fails, keep the reported backup, marker, and
+any displaced data. Address the error in the reported log and retry `datacore recover`. If a hard
+crash left `<install-root>/.install-lock` behind, confirm the installer and its helpers have exited,
+remove the empty lock directory with `rmdir`, then run `datacore recover`.
 
 ## What you need first
 
@@ -399,6 +411,7 @@ act on the right stack.
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
 | `datacore update` | fetch the latest release and upgrade in place with [automatic rollback](#update-and-rollback) on startup failure |
+| `datacore recover` | finish an interrupted update using its recorded phase |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 
 ## Giving Datacore model access

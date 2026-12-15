@@ -29,6 +29,7 @@ PINNED_RELEASE="v0.1.96"
 VERSION="${DATACORE_VERSION:-$PINNED_RELEASE}"
 RELEASE_BASE="${DATACORE_RELEASE_BASE:-https://github.com/david3xu/datacore-install/releases}"
 INSTALL_ROOT="${DATACORE_INSTALL_ROOT:-$HOME/.datacore}"
+case "$INSTALL_ROOT" in /*) ;; *) INSTALL_ROOT="$PWD/$INSTALL_ROOT" ;; esac
 # Data lives under the install root by default, not in a fixed $HOME/.datacore-local. That shared
 # path is what both the bundle's generator and this installer used to default to, so a second
 # install silently adopted the first one's database. Set DATACORE_HOME explicitly to point a new
@@ -80,8 +81,10 @@ SELF_DIR=""
 BUNDLE_DIR=""
 SUMS_FILE=""
 PREVIOUS_DIR=""
-REINSTALL=0
 PRE_UPDATE_BACKUP=""
+BACKUP_DIGEST=""
+BACKUP_LAYOUT=""
+RESTORE_DIR=""
 UPDATE_STATE="$INSTALL_ROOT/.pre-update-backup"
 INSTALL_LOCK=""
 TARGET_SUPPORTS_STARTUP_GATE=0
@@ -230,12 +233,6 @@ Datacore's own scripts run on bun. Retry, or install it yourself and run this in
 
 # ---------------------------------------------------------------- 3. download + verify
 
-sha256_of() {
-  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
-  elif command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-  else die "Neither shasum nor sha256sum is available; cannot verify the download."; fi
-}
-
 fetch() {
   if [ -z "${CURL_RETRY_CHECKED:-}" ]; then
     CURL_RETRY_CHECKED=1
@@ -249,33 +246,6 @@ fetch() {
   else
     curl -fsSL --retry 5 --retry-delay 3 -o "$2" "$1"
   fi
-}
-
-# Move the `current` pointer to a version directory and prove it resolves there.
-#
-# `mv` onto an existing symlink-to-a-directory follows the link and moves the source *inside* the
-# target directory, so a plain `mv -f current.new current` only ever worked on a first install;
-# on an upgrade it left `current` pointing at the old version with a stray `current.new` inside
-# it. `mv -h` is the BSD spelling of "do not follow the destination", `-T` the GNU one; unlinking
-# first is the portable last resort. Both the upgrade swap and the rollback go through here.
-point_current_at() {
-  _target=$1
-  ln -sfn "$_target" "$INSTALL_ROOT/current.new"
-  if ! mv -h "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current" 2>/dev/null \
-     && ! mv -T "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current" 2>/dev/null; then
-    if [ -e "$INSTALL_ROOT/current" ] && [ ! -L "$INSTALL_ROOT/current" ]; then
-      rm -f "$INSTALL_ROOT/current.new"
-      die "$INSTALL_ROOT/current is a real directory, not the version pointer." \
-          "Move it aside and run the installer again."
-    fi
-    rm -f "$INSTALL_ROOT/current"
-    mv "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current"
-  fi
-  _resolved=$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)
-  [ "$_resolved" = "$(cd "$_target" && pwd -P)" ] \
-    || die "The 'current' pointer does not resolve to the installed version." \
-           "expected $_target
-     resolved $_resolved"
 }
 
 download_and_verify() {
@@ -346,27 +316,42 @@ cleanup_install() {
 
 lock_install() {
   mkdir -p "$INSTALL_ROOT"
-  mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || die "Another installer is using $INSTALL_ROOT." \
+  check_recovery_pending
+  mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || die "[install_busy] Another command is using $INSTALL_ROOT." \
     "If an interrupted installer left the lock behind, remove $INSTALL_ROOT/.install-lock after it exits."
   INSTALL_LOCK="$INSTALL_ROOT/.install-lock"
-  if [ -f "$UPDATE_STATE" ]; then
-    { IFS= read -r PRE_UPDATE_BACKUP; IFS= read -r PREVIOUS_DIR; } < "$UPDATE_STATE"
-    rollback_recovery rollback_restore_pending "A previous update still needs database recovery."
+  check_recovery_pending
+}
+
+check_recovery_pending() {
+  if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
+    die "[rollback_recovery_pending] An interrupted update is recorded at $UPDATE_STATE." \
+      "Run: datacore recover"
   fi
 }
 
 stage_bundle() {
   # Resolve the prior bundle under the installer lock, before extracting or moving current.
   _prior="$INSTALL_ROOT/current"
+  if [ -e "$_prior" ] && [ ! -L "$_prior" ]; then
+    die "$_prior is not an installer symlink."
+  fi
   if [ ! -f "$_prior/.env" ] && [ -f "$DATA_HOME/.last-good-bundle" ]; then
     IFS= read -r _prior < "$DATA_HOME/.last-good-bundle" || true
   fi
   if [ -f "$_prior/.env" ]; then PREVIOUS_DIR=$(cd "$_prior" && pwd -P); fi
   mkdir -p "$INSTALL_ROOT/versions"
-  tar -xzf "$TMP/$archive" -C "$INSTALL_ROOT/versions"
+  # Reinstalling or returning to a previously staged version must preserve the prior bundle.
+  _stage=$(mktemp -d "$INSTALL_ROOT/versions/.stage-XXXXXXXX")
+  tar -xzf "$TMP/$archive" -C "$_stage"
+  _bundle_name=${BUNDLE_DIR##*/}
+  if [ -e "$BUNDLE_DIR" ] || [ -L "$BUNDLE_DIR" ]; then
+    BUNDLE_DIR="$BUNDLE_DIR-${_stage##*.stage-}"
+  fi
+  mv "$_stage/$_bundle_name" "$BUNDLE_DIR"
+  rmdir "$_stage"
   [ -d "$BUNDLE_DIR" ] || die "The archive did not unpack to $BUNDLE_DIR."
   BUNDLE_DIR=$(cd "$BUNDLE_DIR" && pwd -P)
-  if [ "$PREVIOUS_DIR" = "$BUNDLE_DIR" ]; then REINSTALL=1; PREVIOUS_DIR=''; fi
   if [ -n "$PREVIOUS_DIR" ]; then
     ok "installed $(basename "$BUNDLE_DIR") (upgrade from $(basename "$PREVIOUS_DIR"))"
   else
@@ -394,30 +379,52 @@ prune_pre_update_backups() {
 }
 
 backup_before_update() {
-  [ "$REINSTALL" = 0 ] || return 0
   if [ -n "$PREVIOUS_DIR" ]; then
     # The update inherits the prior bundle's data home, including a custom data path.
-    _old_home=$(sed -nE 's/^[[:space:]]*(export[[:space:]]+)?DATACORE_HOME[[:space:]]*=[[:space:]]*//p' \
-      "$PREVIOUS_DIR/.env" | tail -1 | sed 's/[[:space:]]#.*$//;s/[[:space:]]*$//')
-    case "$_old_home" in
-      \"*\"|\'*\') _old_home=${_old_home#?}; _old_home=${_old_home%?} ;;
-    esac
+    _old_home=$(update_env_value "$PREVIOUS_DIR/.env" DATACORE_HOME)
     case "$_old_home" in
       /*) DATA_HOME=$_old_home ;;
       ''|change-me-*) die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME." ;;
       *) DATA_HOME="$PREVIOUS_DIR/$_old_home" ;;
     esac
+    _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
+    _old_project=${_old_project:-datacore-local}
+    if [ -n "${DATACORE_COMPOSE_PROJECT:-}" ] && [ "$COMPOSE_PROJECT" != "$_old_project" ]; then
+      die "[update_backup_failed] The previous stack uses Compose project $_old_project." \
+        "Use that project when updating this install so its writers can be stopped."
+    fi
+    COMPOSE_PROJECT="$_old_project"
+    DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
   fi
-  if [ ! -d "$DATA_HOME/postgres" ] && [ ! -e "$DATA_HOME/postgres" ] && [ ! -L "$DATA_HOME/postgres" ]; then
-    info "Skipping the pre-update backup because no PostgreSQL data directory exists at $DATA_HOME/postgres."
-    return
+  if [ -z "$PREVIOUS_DIR" ]; then
+    if [ -d "$DATA_HOME" ]; then
+      _data_entry=$(find "$DATA_HOME/" -mindepth 1 -maxdepth 1 -print -quit) ||
+        die "[update_backup_failed] Could not inspect $DATA_HOME."
+    elif [ -e "$DATA_HOME" ] || [ -L "$DATA_HOME" ]; then
+      die "[update_backup_failed] The data directory is invalid: $DATA_HOME."
+    else
+      _data_entry=''
+    fi
+    [ -z "$_data_entry" ] || die "[update_backup_failed] There is existing data at $DATA_HOME but no previous bundle." \
+      "Restore the previous installation's current link before updating this data."
+    info "Skipping the pre-update backup because the install has no existing data."
+    return 0
   fi
-  [ -n "$PREVIOUS_DIR" ] || die "[update_backup_failed] No previous bundle can back up the database at $DATA_HOME/postgres." \
-    "Restore the previous installation's current link and rerun the update."
 
   _backup_root="$INSTALL_ROOT/backups"
+  mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME."
+  DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) || die "[update_backup_failed] Could not resolve the data directory."
+  _physical_root=$(cd -P "$INSTALL_ROOT" && pwd -P)
+  case "$_physical_root/" in
+    "$DATA_HOME/"*)
+      die "[update_backup_failed] The data directory must be separate from the installer and its backups: $DATA_HOME." ;;
+  esac
+  [ "$DATA_HOME" != / ] || die "[update_backup_failed] The filesystem root cannot be used as the data directory."
+  BACKUP_LAYOUT=files
+
   mkdir -p "$_backup_root" || die "[update_backup_failed] Could not create $_backup_root."
   _backup_root=$(cd "$_backup_root" && pwd -P)
+  case "$_backup_root/" in "$DATA_HOME/"*) die "[update_backup_failed] Backups must be outside $DATA_HOME." ;; esac
   _data_size=$(du -sk "$DATA_HOME") || die "[update_backup_failed] Could not measure data at $DATA_HOME."
   _needed_kib=$(printf '%s\n' "$_data_size" | awk '{printf "%.0f\n", $1 + 1024}')
   _backup_space=$(df -Pk "$_backup_root") || die "[update_backup_failed] Could not check free space at $_backup_root."
@@ -427,15 +434,47 @@ backup_before_update() {
     "[update_backup_insufficient_space] Not enough disk space for the pre-update backup at $_backup_root." \
     "Need at least $_needed_kib KiB, have $_free_kib KiB. Free space and rerun the update."
 
-  _backup_dir=$(mktemp -d "$_backup_root/pre-update-XXXXXXXX") || die "[update_backup_failed] Could not reserve a path in $_backup_root."
-  PRE_UPDATE_BACKUP="$_backup_dir/backup.tar.gz"
-  if ! ( cd "$PREVIOUS_DIR" && ./backup-datacore-local.sh "$PRE_UPDATE_BACKUP" ) \
-    || ! tar -tzf "$PRE_UPDATE_BACKUP" > "$TMP/pre-update-members" \
-    || ! grep -Eq '^(\./)?postgres/' "$TMP/pre-update-members"; then
-    rm -f "$PRE_UPDATE_BACKUP"
-    rmdir "$_backup_dir"
-    die "[update_backup_failed] Could not back up PostgreSQL from $DATA_HOME before the update."
+  # Upgrade from a legacy agent without a marker check by taking it out of launchd
+  # before publishing recovery state or stopping the old stack.
+  suspend_update_login_agent ||
+    die "[update_login_agent_failed] Could not disarm the macOS login agent. Resolve that before retrying the update."
+  RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
+  write_update_phase preparing || recovery_failed rollback_state_failed "Could not record update preparation."
+  stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1 ||
+    recovery_failed update_backup_failed "Could not stop the previous stack for the pre-update backup."
+  if [ -e "$DATA_HOME/postgres" ] || [ -L "$DATA_HOME/postgres" ]; then
+    BACKUP_LAYOUT=database
+    if [ -e "$DATA_HOME/postgres/postmaster.pid" ]; then
+      recovery_failed update_backup_failed "PostgreSQL still has a postmaster.pid after stopping the old stack. Verify the Docker context and that PostgreSQL stopped cleanly."
+    fi
+    verify_snapshot_layout "$DATA_HOME" &&
+      _external_pg=$(find "$DATA_HOME/postgres" -type l -print -quit) &&
+      [ -z "$_external_pg" ] ||
+      recovery_failed update_backup_failed "PostgreSQL and its Coordinator configuration must be local to the data directory."
   fi
+
+  _backup_dir=$(mktemp -d "$_backup_root/pre-update-XXXXXXXX") ||
+    recovery_failed update_backup_failed "Could not reserve a backup path in $_backup_root."
+  PRE_UPDATE_BACKUP="$_backup_dir/backup.tar.gz"
+  # Snapshot the complete stopped data tree, including Coordinator config that
+  # 0.1.95's bundle backup omits. No bundle backup helper runs or restarts anything.
+  if ! tar -czf "$_backup_dir/backup.partial" -C "$DATA_HOME" . >> "$RECOVERY_LOG" 2>&1 ||
+    ! gzip -t "$_backup_dir/backup.partial" >> "$RECOVERY_LOG" 2>&1 ||
+    ! tar -tzf "$_backup_dir/backup.partial" > "$TMP/pre-update-members" 2>> "$RECOVERY_LOG" ||
+    { [ "$BACKUP_LAYOUT" = database ] &&
+      { ! grep -Fxq './coordinator/executors.json' "$TMP/pre-update-members" ||
+        grep -Fxq './postgres/postmaster.pid' "$TMP/pre-update-members"; }; } ||
+    ! mv "$_backup_dir/backup.partial" "$PRE_UPDATE_BACKUP"; then
+    rm -f "$_backup_dir/backup.partial"
+    rmdir "$_backup_dir"
+    PRE_UPDATE_BACKUP=''
+    recovery_failed update_backup_failed "Could not back up $DATA_HOME before the update. The candidate never launched."
+  fi
+  BACKUP_DIGEST=$(sha256_of "$PRE_UPDATE_BACKUP") &&
+    [ -n "$BACKUP_DIGEST" ] && sync_recovery_path "$PRE_UPDATE_BACKUP" &&
+    sync_recovery_path "$_backup_dir" && sync_recovery_path "$_backup_root" &&
+    write_update_phase backup-taken ||
+    recovery_failed rollback_state_failed "Could not record the verified backup. The candidate never launched."
   ok "Saved pre-update backup at $PRE_UPDATE_BACKUP"
   prune_pre_update_backups "$_backup_root"
 }
@@ -620,19 +659,13 @@ prepare_upgrade_guard() {
   UPDATE_DOCKER=$(command -v docker) || die "Could not locate Docker for the update."
   UPDATE_DOCKER_COMPOSE=$(command -v docker-compose || true)
   UPDATE_CANDIDATE="$BUNDLE_DIR"
-  UPDATE_START_ATTEMPT="$TMP/candidate-start-attempted"
-  export UPDATE_DOCKER UPDATE_DOCKER_COMPOSE UPDATE_CANDIDATE UPDATE_START_ATTEMPT
+  export UPDATE_DOCKER UPDATE_DOCKER_COMPOSE UPDATE_CANDIDATE INSTALL_ROOT RECOVERY_LIB UPDATE_STATE
   mkdir "$TMP/update-bin"
   cat > "$TMP/update-bin/docker" <<'GUARD'
 #!/bin/sh
 set -eu
 
 guard_start() {
-  if [ "$(pwd -P)" != "$UPDATE_CANDIDATE" ] ||
-    { [ -n "$workspace_env" ] && ! cmp -s "$workspace_env" "$UPDATE_CANDIDATE/.env"; }; then
-    echo 'Previous stack restart deferred until database rollback.' >&2
-    exit 1
-  fi
   while [ "$#" -gt 0 ]; do
     case "$1" in
       -p|--project-name|-f|--file|--profile|--project-directory|--env-file) shift 2 ;;
@@ -642,6 +675,11 @@ guard_start() {
     esac
   done
   [ "$#" -gt 0 ] || return 0
+  if [ "$(pwd -P)" != "$UPDATE_CANDIDATE" ] ||
+    { [ -n "$workspace_env" ] && ! cmp -s "$workspace_env" "$UPDATE_CANDIDATE/.env"; }; then
+    echo 'Previous stack restart deferred until database rollback.' >&2
+    exit 1
+  fi
   # The containerized Compose fallback runs in the caller's directory. The bundle's
   # rollback uses --remove-orphans even if the mirrored .env matches the candidate's.
   for arg do
@@ -650,13 +688,27 @@ guard_start() {
       exit 1
     fi
   done
-  touch "$UPDATE_START_ATTEMPT"
+  . "$RECOVERY_LIB"
+  read_update_state || exit 1
+  _candidate_home=$(update_env_value "$UPDATE_CANDIDATE/.env" DATACORE_HOME)
+  case "$_candidate_home" in /*) ;; *) exit 1 ;; esac
+  if [ "$(cd -P "$_candidate_home" && pwd -P)" != "$DATA_HOME" ]; then
+    echo 'Candidate DATACORE_HOME does not match the stopped pre-update snapshot.' >&2
+    exit 1
+  fi
+  case "$UPDATE_PHASE" in
+    backup-taken) write_update_phase candidate-launching ;;
+    candidate-launching) ;;
+    *) exit 1 ;;
+  esac
 }
 
 workspace_env=''
 case "${0##*/}:${1:-}" in
   docker-compose:*) guard_start "$@"; exec "$UPDATE_DOCKER_COMPOSE" "$@" ;;
   docker:compose) ( shift; guard_start "$@" ) || exit 1 ;;
+  docker:load)
+    case "${3:-}" in "$UPDATE_CANDIDATE"/images/*.tar) ;; *) exit 1 ;; esac ;;
   docker:run)
     # Local Edition's Compose-in-Docker fallback mounts a mirrored bundle at /workspace.
     if [ "$#" -ge 11 ] && [ "$4" = /docker-compose ] && [ "${8%:/workspace}" != "$8" ]; then
@@ -672,71 +724,14 @@ GUARD
   fi
 }
 
-shell_quote() {
-  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
-rollback_recovery() {
-  die "[$1] $2" "Pre-update backup: $PRE_UPDATE_BACKUP" \
-    "To restore it manually and return current to the previous bundle, run:" \
-    "  PATH=$(shell_quote "$BIN_DIR"):\"\$PATH\" DATACORE_LOCAL_COMPOSE_PROJECT=$(shell_quote "$COMPOSE_PROJECT") $(shell_quote "$PREVIOUS_DIR/restore-datacore-local.sh") $(shell_quote "$PRE_UPDATE_BACKUP") &&" \
-    "  ln -sfn $(shell_quote "$PREVIOUS_DIR") $(shell_quote "$INSTALL_ROOT/current") &&" \
-    "  rm -f $(shell_quote "$UPDATE_STATE")"
-}
-
-rollback_upgrade() {
-  if [ ! -f "$UPDATE_START_ATTEMPT" ]; then
-    point_current_at "$PREVIOUS_DIR"
-    rm -f "$UPDATE_STATE"
-    die "The upgrade failed before starting the new version." "$(tail -12 "$_failed_log")" \
-      "Full output: $_failed_log"
-  fi
-
-  # Use the candidate to stop its services, then the previous bundle to restore into its
-  # deployment. The restore command also stops its database and validates the archive.
-  point_current_at "$BUNDLE_DIR"
-  if ! ( cd "$BUNDLE_DIR" && COMPOSE_PROFILES=litellm ./stop-datacore-local.sh ) >> "$_failed_log" 2>&1; then
-    if [ -n "$PRE_UPDATE_BACKUP" ]; then
-      rollback_recovery rollback_stop_failed "Could not stop the stack for database rollback. Full output: $_failed_log"
-    fi
-    die "[rollback_stop_failed] Could not stop the stack. Full output: $_failed_log"
-  fi
-  if [ -z "$PRE_UPDATE_BACKUP" ]; then
-    # The candidate may have initialized a database. Keep it paired with that version.
-    die "[rollback_no_backup] The upgrade failed and no PostgreSQL data directory existed before it started." \
-      "The stack is stopped. Full output: $_failed_log"
-  fi
-  if ! ( cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh "$PRE_UPDATE_BACKUP" ) >> "$_failed_log" 2>&1; then
-    rollback_recovery rollback_restore_failed "Could not restore the database. The stack is stopped. Full output: $_failed_log"
-  fi
-
-  point_current_at "$PREVIOUS_DIR"
-  rm -f "$UPDATE_STATE"
-  for _image in "$PREVIOUS_DIR"/images/*.tar; do
-    [ -f "$_image" ] || continue
-    docker load -i "$_image" >> "$_failed_log" 2>&1 || die \
-      "[rollback_start_failed] Database restored, but could not load the previous images. Full output: $_failed_log"
-  done
-  if ! (
-    cd "$PREVIOUS_DIR" || exit 1
-    if grep -Eq '^DATACORE_LOCAL_ENABLE_LITELLM=["'"'"']?1["'"'"']?$' .env; then
-      COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}litellm"
-      export COMPOSE_PROFILES
-    fi
-    DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh
-  ) >> "$_failed_log" 2>&1; then
-    die "[rollback_start_failed] Database restored, but the previous version could not start. Full output: $_failed_log"
-  fi
-  if ! ( cd "$PREVIOUS_DIR" && BUNDLE_DIR="$PREVIOUS_DIR" check_startup ) >> "$_failed_log" 2>&1; then
-    die "[rollback_readiness_failed] Database restored, but the previous version failed readiness checks. Full output: $_failed_log"
-  fi
-  die "The upgrade failed. Rollback restored the database and verified $(basename "$PREVIOUS_DIR") is ready." \
-    "Pre-update backup: $PRE_UPDATE_BACKUP" "Full output: $_failed_log"
-}
-
 startup_failed() {
   _failed_log=$1
-  if [ -n "$PREVIOUS_DIR" ]; then rollback_upgrade; fi
+  if [ -n "$PREVIOUS_DIR" ]; then
+    printf 'Candidate startup failed. Full output: %s\n' "$_failed_log" >&2
+    resume_update
+    die "The update command failed. See the recovery result above." \
+      "Pre-update backup: $PRE_UPDATE_BACKUP" "Recovery log: $RECOVERY_LOG"
+  fi
   die "Datacore failed to start." "$(tail -12 "$_failed_log")" \
     "Full output: $_failed_log" "Diagnose: $BIN_DIR/datacore doctor"
 }
@@ -758,13 +753,6 @@ start_stack() {
   if [ -n "$PREVIOUS_DIR" ]; then
     prepare_upgrade_guard
     _start_path="$TMP/update-bin:$PATH"
-    if [ -n "$PRE_UPDATE_BACKUP" ]; then
-      _state_tmp=$(mktemp "$INSTALL_ROOT/.pre-update-backup.XXXXXXXX") || die "Could not create update state."
-      if ! printf '%s\n' "$PRE_UPDATE_BACKUP" "$PREVIOUS_DIR" > "$_state_tmp" || ! mv -f "$_state_tmp" "$UPDATE_STATE"; then
-        rm -f "$_state_tmp"
-        die "Could not record the pre-update backup at $PRE_UPDATE_BACKUP."
-      fi
-    fi
   fi
   point_current_at "$BUNDLE_DIR"
   if [ "$_cmd" != ./start-datacore-local.sh ]; then
@@ -777,17 +765,32 @@ B='' D='' R=''
 BUNDLE_DIR=$PWD
 BIN_DIR=$DATACORE_STARTUP_BIN_DIR
 check_startup >"$DATACORE_STARTUP_GATE_LOG" 2>&1
+if [ -n "${DATACORE_STARTUP_RECOVERY_LIB:-}" ]; then
+  . "$DATACORE_STARTUP_RECOVERY_LIB"
+  read_update_state
+  [ "$UPDATE_PHASE" = candidate-launching ]
+  write_update_phase candidate-ready
+fi
 RUN_STARTUP_GATE
     _stderr="$TMP/startup-helper.stderr"
+    _gate_recovery=''
+    [ -z "$PREVIOUS_DIR" ] || _gate_recovery="$RECOVERY_LIB"
     if ! PATH="$_start_path" DATACORE_LOCAL_EDITION_STARTUP_GATE="$_gate_script" DATACORE_STARTUP_BIN_DIR="$BIN_DIR" \
-      DATACORE_STARTUP_GATE_LOG="$_gate_log" "$_cmd" "$@" >"$_log" 2>"$_stderr"; then
+      DATACORE_STARTUP_RECOVERY_LIB="$_gate_recovery" DATACORE_STARTUP_GATE_LOG="$_gate_log" \
+      "$_cmd" "$@" >"$_log" 2>"$_stderr"; then
       if [ -f "$_gate_log" ]; then cat "$_gate_log" >&2; fi
       cat "$_stderr" >>"$_log"
       startup_failed "$_log"
     fi
     # Keep post-commit warnings, including instructions for superseded credentials.
     cat "$_stderr" >&2
-    if [ -n "$PRE_UPDATE_BACKUP" ]; then rm -f "$UPDATE_STATE"; fi
+    if [ -n "$PREVIOUS_DIR" ]; then
+      if [ "$(sed -n '1p' "$UPDATE_STATE")" != candidate-ready ]; then
+        printf 'The candidate did not record readiness.\n' >> "$_log"
+        startup_failed "$_log"
+      fi
+      finish_update_recovery
+    fi
   else
     # Check Startup here when restarting an installed bundle, which writes no last-good record.
     if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh >"$_log" 2>&1; then
@@ -861,6 +864,29 @@ die()  {
   while [ $# -gt 0 ]; do printf '%s\n' "$1" >&2; shift; done
   printf '\n' >&2
   exit 1
+}
+
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then _digest_line=$(shasum -a 256 "$1") || return 1
+  elif command -v sha256sum >/dev/null 2>&1; then _digest_line=$(sha256sum "$1") || return 1
+  else die "Neither shasum nor sha256sum is available; cannot verify the download."; fi
+  printf '%s\n' "${_digest_line%% *}"
+}
+
+# Replace the version pointer atomically, including when it targets a directory.
+point_current_at() {
+  _target=$1
+  _current="$INSTALL_ROOT/current"
+  _expected=$(cd "$_target" && pwd -P) || die "Could not resolve $_target."
+  if [ -e "$_current" ] && [ ! -L "$_current" ]; then
+    die "$_current is not an installer symlink."
+  fi
+  ln -sfn "$_target" "$INSTALL_ROOT/current.new" &&
+    { mv -h "$INSTALL_ROOT/current.new" "$_current" 2>/dev/null ||
+      mv -T "$INSTALL_ROOT/current.new" "$_current"; } ||
+    die "Could not replace $_current with a link to $_target."
+  _resolved=$(cd "$_current" && pwd -P) && [ "$_resolved" = "$_expected" ] ||
+    die "$_current does not resolve to $_target."
 }
 
 # every container lives in a Linux VM, and colima can run several profiles at once, each with its
@@ -1276,7 +1302,7 @@ register_clients() {
 # The front door is three files: the `datacore` dispatcher and the two lib scripts it execs for
 # `provider` and `worker`. Installing only the dispatcher leaves those verbs dead, so place all
 # three. Prefer siblings of this script (local run / dev); otherwise take them from the release.
-CLI_FILES="datacore lib/provider.sh lib/worker.sh lib/project.sh lib/report.sh lib/connect.sh lib/uninstall.sh lib/uninstall-desktop-entry.py lib/install-desktop-entry.py"
+CLI_FILES="datacore lib/provider.sh lib/worker.sh lib/project.sh lib/report.sh lib/connect.sh lib/uninstall.sh lib/uninstall-desktop-entry.py lib/install-desktop-entry.py lib/update-recovery.sh"
 
 install_command() {
   mkdir -p "$BIN_DIR/lib"
@@ -1353,6 +1379,7 @@ install_command() {
 # "exec: bun: not found". Install it, then prepend the directories that actually hold bun and the
 # worker CLIs.
 install_login_agent() {
+  check_recovery_pending
   [ "${DATACORE_SKIP_LOGIN_AGENT:-0}" = 1 ] && { info "autostart skipped (DATACORE_SKIP_LOGIN_AGENT)"; return 0; }
   if [ "$PLATFORM_OS" != macos ]; then
     info "autostart at login is macOS-only here; start it yourself with: datacore start"
@@ -1363,7 +1390,7 @@ install_login_agent() {
 
   _plist="$HOME/Library/LaunchAgents/com.datacore.local-edition.plist"
   _alog="${TMPDIR:-/tmp}/datacore-login-agent.$$.log"
-  if ! ( cd "$BUNDLE_DIR" && "$_agent" ) >"$_alog" 2>&1; then
+  if ! (cd "$BUNDLE_DIR" && DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$_agent") >"$_alog" 2>&1; then
     warn "could not install the login agent; start Datacore yourself with: datacore start"
     info "$(tail -2 "$_alog" | tr '\n' ' ')"
     rm -f "$_alog"; return 0
@@ -1400,6 +1427,7 @@ install_login_agent() {
   _uid=$(id -u)
   if launchctl print "gui/$_uid/com.datacore.local-edition" >/dev/null 2>&1 ||
      launchctl list 2>/dev/null | grep -q 'com\.datacore\.local-edition'; then
+    rm -f "$INSTALL_ROOT/.update-suspended-login-agent.plist"
     ok "starts automatically at login (remove it with: datacore uninstall)"
   else
     warn "the login agent is not registered, so Datacore will not start at login"
@@ -1476,6 +1504,7 @@ EOF
 
 main() {
   say ""; say "${B}Installing Datacore${R}"
+  check_recovery_pending
   step "Checking your machine";      detect_platform
   step "Downloading";                download_and_verify
   lock_install
@@ -1483,7 +1512,25 @@ main() {
   step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
   step "Installing the command";     install_command
-  if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then backup_before_update; fi
+  if [ -n "$PREVIOUS_DIR" ] && [ "${DATACORE_SKIP_START:-0}" = 1 ]; then
+    info "Staged $BUNDLE_DIR. The previous version remains selected. Run datacore update to activate a new bundle."
+    return
+  fi
+  if [ -n "$PREVIOUS_DIR" ]; then
+    RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
+    [ -f "$RECOVERY_LIB" ] && "$BIN_DIR/datacore" recover --help >/dev/null 2>&1 ||
+      die "[update_recovery_unavailable] This release must ship the recovery helper and its datacore command before updating existing data."
+    . "$RECOVERY_LIB"
+    _startup_support=$(mktemp "$BIN_DIR/lib/.update-startup.XXXXXXXX")
+    startup_gate_functions > "$_startup_support" &&
+      mv -f "$_startup_support" "$BIN_DIR/lib/update-startup.sh" ||
+      die "Could not install the update readiness checks."
+    sync_recovery_path "$BIN_DIR" recursive &&
+      sync_recovery_path "$BUNDLE_DIR" recursive &&
+      sync_recovery_path "$(dirname "$BUNDLE_DIR")" ||
+      die "Could not sync the staged bundle and recovery command."
+  fi
+  backup_before_update
   step "Configuring";                prepare_env
   if [ "${DATACORE_SKIP_START:-0}" = 1 ]; then
     point_current_at "$BUNDLE_DIR"
@@ -1491,9 +1538,13 @@ main() {
   else
     step "Starting"; start_stack
   fi
-  step "Workers";                    lean_workers
+  if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
+    step "Workers";                  lean_workers
+  fi
   step "Connecting your AI clients"; register_clients
-  step "Finishing";                  install_login_agent
+  if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
+    step "Finishing";                install_login_agent
+  fi
 
   summarise_projects
   print_summary

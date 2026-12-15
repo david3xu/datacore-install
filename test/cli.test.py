@@ -22,13 +22,22 @@ class CliGuardTests(unittest.TestCase):
 
         self.backup_marker = self.home / "backup-invoked"
         self.restore_marker = self.home / "restore-invoked"
+        self.start_marker = self.home / "start-invoked"
+        self.fetch_marker = self.home / "fetch-invoked"
+
+        fake_start = self.current / "start-datacore-local.sh"
+        fake_start.write_text('#!/bin/sh\ntouch "$HOME/start-invoked"\n')
+        fake_start.chmod(0o755)
+        fake_curl = self.home / "curl"
+        fake_curl.write_text('#!/bin/sh\ntouch "$HOME/fetch-invoked"\nexit 99\n')
+        fake_curl.chmod(0o755)
 
         fake_backup = self.current / "backup-datacore-local.sh"
-        fake_backup.write_text(f"#!/bin/sh\ntouch {self.backup_marker}\n")
+        fake_backup.write_text('#!/bin/sh\ntouch "$HOME/backup-invoked"\n')
         fake_backup.chmod(0o755)
 
         fake_restore = self.current / "restore-datacore-local.sh"
-        fake_restore.write_text(f"#!/bin/sh\ntouch {self.restore_marker}\n")
+        fake_restore.write_text('#!/bin/sh\ntouch "$HOME/restore-invoked"\n')
         fake_restore.chmod(0o755)
 
     def tearDown(self):
@@ -39,6 +48,7 @@ class CliGuardTests(unittest.TestCase):
             **os.environ,
             "HOME": str(self.home),
             "TMPDIR": str(self.home),
+            "PATH": f"{self.home}:{os.environ['PATH']}",
             "DATACORE_INSTALL_ROOT": str(self.install_root),
         }
         return subprocess.run(
@@ -76,6 +86,18 @@ class CliGuardTests(unittest.TestCase):
         result = self.run_cli("restore", str(self.home / "archive.tar.gz"))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.restore_marker.exists())
+
+    def test_recovery_blocks_any_wrapper_path_that_can_start_services(self):
+        (self.install_root / ".pre-update-backup").write_text("candidate-launching\n")
+        for args in (("start",), ("update",), ("backup",), ("restore", "archive.tar.gz"),
+                     ("worker", "sync"), ("project", "link"), ("uninstall",)):
+            with self.subTest(args=args):
+                result = self.run_cli(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("[rollback_recovery_pending]", result.stderr)
+                self.assertIn("datacore recover", result.stderr)
+        for marker in (self.start_marker, self.fetch_marker, self.backup_marker, self.restore_marker):
+            self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
