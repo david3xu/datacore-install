@@ -154,6 +154,8 @@ colima_unavailable() {
 }
 
 desktop_stat_format() (
+  # GNU stat treats -f as a filesystem query. Require a device:inode result
+  # before using a format, regardless of the platform running the guard.
   for _format in -f -c; do
     _sample=$(LC_ALL=C stat -L "$_format" '%d:%i' / 2>/dev/null) || continue
     if printf '%s\n' "$_sample" | LC_ALL=C grep -qx '[0-9][0-9]*:[0-9][0-9]*'; then

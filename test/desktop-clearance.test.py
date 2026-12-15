@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the shipped shell and Bun clearance guard against isolated socket fixtures."""
+"""Run the shipped desktop clearance guard against isolated socket fixtures."""
 
 import errno
 import json
@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import socket
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
@@ -15,10 +14,10 @@ from urllib.parse import parse_qs, urlsplit
 
 
 REPO = Path(__file__).resolve().parents[1]
-COLIMA = (REPO / "lib/colima.sh").read_text().replace(
-    " /Applications/Docker.app /var/run/docker.sock",
-    ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"',
-)
+COLIMA = (REPO / "lib/colima.sh").read_text()
+RECOVERY = REPO / "lib/update-recovery.sh"
+HOST_CANDIDATES = " /Applications/Docker.app /var/run/docker.sock"
+FIXTURE_CANDIDATES = ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"'
 CURL = 'env -i HOME="$HOME" PATH="$PATH" LC_ALL=C /usr/bin/curl'
 CASES = json.loads((REPO / "test/fixtures/desktop-clearance-cases.json").read_text())
 COLIMA_SOCKET = ".colima/default/docker.sock"
@@ -35,13 +34,22 @@ class DesktopClearanceTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(prefix="desktop-clearance-")
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
+        self.assertEqual(COLIMA.count(HOST_CANDIDATES), 1)
+        self.assertEqual(COLIMA.count(CURL), 1)
+        helper = COLIMA.replace(HOST_CANDIDATES, FIXTURE_CANDIDATES)
         self.helper = self.temp / "colima.sh"
-        self.helper.write_text(COLIMA.replace(CURL, "desktop_curl"))
+        self.helper.write_text(helper.replace(CURL, "desktop_curl"))
         self.live_helper = self.temp / "colima-live.sh"
-        self.live_helper.write_text(COLIMA)
-        # Only the AF_UNIX transport and socket type need fixtures for the table.
-        # Identity, path traversal, and all error handling still use native stat.
-        fixture_test = self.temp / "test"
+        self.live_helper.write_text(helper)
+        bun = self.temp / "bun"
+        bun.write_text('#!/bin/sh\nexec node --require "$TEST_NODE_PLATFORM" "$@"\n')
+        bun.chmod(0o755)
+        self.node_platform = self.temp / "platform.cjs"
+        self.node_platform.write_text('Object.defineProperty(process, "platform", { value: "darwin" });\n')
+        # The table uses regular files as sockets. The curl integration uses real sockets.
+        self.fake_sockets = self.temp / "fake-sockets"
+        self.fake_sockets.mkdir()
+        fixture_test = self.fake_sockets / "test"
         fixture_test.write_text('#!/bin/sh\nif [ "$1" = -S ]; then [ -f "$2" ]; else exec /bin/test "$@"; fi\n')
         fixture_test.chmod(0o755)
 
@@ -62,12 +70,15 @@ class DesktopClearanceTests(unittest.TestCase):
         path = self.entry(home / config / "contexts/meta" / name / "meta.json")
         path.write_text(json.dumps({"Name": name, "Endpoints": {"docker": {"Host": f"unix://{endpoint}"}}}))
 
-    def verify(self, home, *, confirm=False, live=False, config=None):
-        path = os.environ["PATH"]
+    def verify(self, home, *, confirm=False, live=False, config=None, platform="macos"):
+        path = f"{self.temp}:{os.environ['PATH']}"
         env = {
             "HOME": str(home),
-            "PATH": path if live else f"{self.temp}:{path}",
+            "PATH": path if live else f"{self.fake_sockets}:{path}",
+            "PLATFORM_OS": platform,
+            "TEST_RECOVERY": str(RECOVERY),
             "TEST_HELPER": str(self.live_helper if live else self.helper),
+            "TEST_NODE_PLATFORM": str(self.node_platform),
             "TEST_REPLIES": str(self.temp),
             "INSTALLER_CONFIRMED_NO_DESKTOP_STACK": str(int(confirm)),
         }
@@ -78,6 +89,12 @@ class DesktopClearanceTests(unittest.TestCase):
         return subprocess.run(["sh", "-eu", "-c", r"""
             die() { printf '%s\n' "$@" >&2; exit 1; }
             id() { printf 'fixture:*:1:1::0:0:Fixture:%s:/bin/sh\n' "$HOME"; }
+            stat() {
+              case "$4" in
+                /|"$HOME"/*) command stat "$@" ;;
+                *) printf '%s\n' 'stat target is outside the fixture' >&2; return 2 ;;
+              esac
+            }
             desktop_curl() {
               test "$1:$2:$3:$4:$5:$6:$7:$8:$9" = '-q:--fail:--silent:--verbose:--max-time:5:--noproxy:*:--write-out'
               shift 9
@@ -90,7 +107,11 @@ class DesktopClearanceTests(unittest.TestCase):
               return "$(cat "$reply.status")"
             }
             . "$TEST_HELPER"
-            require_no_desktop_stack datacore-local "$HOME/install"
+            . "$TEST_RECOVERY"
+            require_update_runtime() { :; }
+            INSTALL_ROOT="$HOME/install"
+            COMPOSE_PROJECT=datacore-local
+            require_update_launch_runtime
         """], cwd=home, env=env, capture_output=True, text=True)
 
     def daemon(self, path, response, *, containers=None):
@@ -202,10 +223,7 @@ class DesktopClearanceTests(unittest.TestCase):
                     self.entry(home / MARKER)
                 config = home / "docker config" if "home-context-with-docker-config" in case["entries"] else None
                 result = self.verify(home, config=config)
-                expected = case["expected"]
-                if sys.platform == "linux":
-                    expected = case.get("expectedLinux", expected)
-                self.assert_outcome(result, expected)
+                self.assert_outcome(result, case["expected"])
                 probes = home / "probes"
                 calls = probes.read_text().splitlines() if probes.exists() else []
                 self.assertEqual(len(calls), 2 * case["probes"])
@@ -215,6 +233,13 @@ class DesktopClearanceTests(unittest.TestCase):
                     self.assertFalse((home / MARKER).exists())
                 if case["name"] == "trace-with-clean":
                     self.assertTrue((home / MARKER).is_file())
+
+    def test_linux_skips_desktop_clearance(self):
+        home = self.case_home(self.temp / "linux")
+        self.daemon(home / SYSTEM_SOCKET, "active")
+        self.assert_outcome(self.verify(home, platform="linux"), "pass")
+        self.assertFalse((home / "probes").exists())
+        self.assertFalse((home / MARKER).exists())
 
     def test_confirmation_applies_only_to_stopped_daemons(self):
         for state, expected in (("stopped", "pass"), ("active", "docker_desktop_stack_present"),
