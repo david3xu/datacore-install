@@ -183,6 +183,52 @@ You do **not** need Node, Bun, Python, or any AI CLI installed to get started. D
 scripts run on bun; if your machine has none, the installer puts a private copy in
 `~/.datacore/bin` and changes nothing system-wide.
 
+### Docker Desktop clearance on macOS
+
+Both the installer and the bundle check for competing Docker daemons on every
+call. They follow links when inspecting the default Colima socket at
+`<OS-account-home>/.colima/default/docker.sock` and identify it by device and
+inode. If the Colima socket is missing, the check reports `[colima_unavailable]`.
+
+- Inspect `/var/run/docker.sock`, `~/.docker/run/docker.sock`,
+  `~/.docker/desktop/docker.sock`,
+  `~/Library/Containers/com.docker.docker/Data/docker.sock`,
+  `~/Library/Containers/com.docker.docker/Data/docker.raw.sock`,
+  `~/Library/Containers/com.docker.docker/Data/docker-cli.sock`, and every
+  `unix://` endpoint in Docker context metadata under both `~/.docker` and
+  `DOCKER_CONFIG` when set. Here `~` is the OS account home. Follow links,
+  skip absent paths (`ENOENT`, `ENOTDIR`, or a dangling link), and skip sockets
+  with Colima's device and inode. Any other stat error causes
+  `[docker_desktop_unverified]`.
+- Query each other socket at `/containers/json?all=1` for containers from
+  every project, including stopped containers. A container causes
+  `[docker_desktop_stack_present]` if any of these conditions apply.
+  - Its `com.docker.compose.project` label matches the installed Compose
+    project, `datacore-local`, or the bundle's legacy project if set.
+  - Its image is `datacore-local-runtime`, `datacore-local-coordinator`, or
+    `datacore-local-gateway`, including repository prefixes, tags, and digests.
+  - A mount source resolves to the same path as `DATACORE_HOME/postgres`,
+    regardless of the mount destination. Strip a leading `/host_mnt` or
+    `/run/desktop/mnt/host` from the source before resolving links.
+
+  A refused connection means the daemon is stopped. An HTTP 200 response
+  with no matching containers clears that daemon.
+  A timeout, HTTP `000` after a connection, malformed response, or other
+  transport or HTTP error causes `[docker_desktop_unverified]`.
+- A stopped daemon requires a regular `<install-root>/.docker-desktop-cleared`
+  marker. The same rule applies when no other daemon is reachable and an
+  entry exists at `/Applications/Docker.app`, `~/Applications/Docker.app`,
+  or `~/Library/Containers/com.docker.docker`. Bring the other daemon online,
+  remove any Datacore containers while preserving their data, and retry the
+  installer to verify clearance. If the daemon is stopped and you have already
+  verified that it has no Datacore containers, run
+  `datacore update --confirm-no-docker-desktop-stack` or pass the same flag
+  to `install.sh`. The installer records clearance after successful
+  verification or explicit confirmation of this stopped-daemon case.
+- A marker or confirmation cannot override a Datacore container, a stat
+  error, or a failed probe. A Colima-only Mac with no Docker Desktop traces
+  passes without a marker.
+
 ## Platforms
 
 Each release carries one archive per CPU architecture, because the bundle ships container images;

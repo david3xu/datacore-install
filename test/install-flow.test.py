@@ -211,7 +211,7 @@ class InstallFlowTests(unittest.TestCase):
             shift 9
             test "$1:$2" = '\n%{http_code}:--unix-socket'
             test "$3" = "$HOME/.docker/run/docker.sock"
-            case "$4" in http://localhost/containers/json\?all=1\&filters=*) ;; *) exit 98 ;; esac
+            test "$4" = 'http://localhost/containers/json?all=1'
             printf '%s\n' "$3 http://localhost/containers/json?all=1" >> "$HOME/desktop-probes"
             if [ -f "$HOME/desktop-lost" ] || [ "${TEST_DESKTOP_DOWN:-0}" = 7 ]; then
               printf '%s\n' "* Immediate connect fail for $3: Connection refused" >&2

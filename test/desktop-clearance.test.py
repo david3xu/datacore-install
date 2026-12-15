@@ -25,7 +25,8 @@ SYSTEM_SOCKET = "system/var/run/docker.sock"
 USER_SOCKET = ".docker/run/docker.sock"
 CONTAINER = "Library/Containers/com.docker.docker"
 MARKER = "install/.docker-desktop-cleared"
-STACK = '[{"Id":"fixture-id","Image":"fixture-image"}]'
+PROJECT_LABEL = "com.docker.compose.project"
+STACK = '[{"Id":"fixture-id","Image":"fixture-image","Labels":{"com.docker.compose.project":"datacore-local"}}]'
 
 
 class DesktopClearanceTests(unittest.TestCase):
@@ -91,7 +92,7 @@ class DesktopClearanceTests(unittest.TestCase):
             require_no_desktop_stack datacore-local "$HOME/install"
         """], cwd=home, env=env, capture_output=True, text=True)
 
-    def daemon(self, path, response):
+    def daemon(self, path, response, *, containers=None):
         self.entry(path)
         body, code, status, error = {
             "active": (STACK, "200", 0, ""),
@@ -103,6 +104,8 @@ class DesktopClearanceTests(unittest.TestCase):
             "connect-error": ("", "000", 7, "Permission denied"),
             "stopped": ("", "000", 7, "Connection refused"),
         }[response]
+        if containers is not None:
+            body = json.dumps(containers)
         identity = path.stat()
         reply = self.temp / f"{identity.st_dev}:{identity.st_ino}"
         reply.with_suffix(".response").write_text(f"{body}\n{code}")
@@ -131,8 +134,8 @@ class DesktopClearanceTests(unittest.TestCase):
             elif kind == "symlink-loop":
                 self.entry(home / SYSTEM_SOCKET, "docker.sock")
             elif kind == "case-insensitive-desktop":
-                stored = home / CONTAINER / "Data/docker.sock"
-                alias = home / CONTAINER.swapcase() / "dATA/docker.sock"
+                stored = home / CONTAINER / "Data/context.sock"
+                alias = home / CONTAINER.swapcase() / "dATA/context.sock"
                 self.daemon(stored, "active")
                 # On case-sensitive filesystems, create an independently named socket fixture.
                 if not alias.exists():
@@ -140,6 +143,26 @@ class DesktopClearanceTests(unittest.TestCase):
                 self.context(home, alias)
             elif kind == "desktop-trace":
                 (home / "Applications/Docker.app").mkdir(parents=True)
+            elif kind == "other-project-postgres-mount":
+                bundle = home / "install/current"
+                postgres = home / "physical data/postgres"
+                (postgres / "nested").mkdir(parents=True)
+                (bundle / "saved data").symlink_to(postgres.parent)
+                (home / "alias").symlink_to(postgres / "nested")
+                (bundle / ".env").write_text('DATACORE_HOME="saved data"\n')
+                self.daemon(home / USER_SOCKET, "clean", containers=[{
+                    "Id": "foreign-container", "Image": "postgres:16", "State": "exited",
+                    "Labels": {PROJECT_LABEL: "other-project"},
+                    "Mounts": [{"Type": "bind", "Source": f"/run/desktop/mnt/host{home}/alias/..",
+                                "Destination": "/custom-database"}],
+                }])
+            elif kind == "legacy-desktop-socket":
+                self.daemon(home / CONTAINER / "Data/docker.sock", "active")
+            elif kind == "home-context-with-docker-config":
+                path = home / "context-only.sock"
+                self.daemon(path, "active")
+                self.context(home, path)
+                (home / "docker config/contexts/meta").mkdir(parents=True)
             else:
                 path = home / (USER_SOCKET if index == 0 else f".docker/desktop/docker.sock")
                 self.daemon(path, kind)
@@ -151,12 +174,11 @@ class DesktopClearanceTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(f"[{expected}]", result.stderr)
 
-    def assert_query(self, url, project="datacore-local"):
+    def assert_query(self, url):
         parts = urlsplit(url)
         self.assertEqual(parts.path, "/containers/json")
         query = parse_qs(parts.query)
-        self.assertEqual(query["all"], ["1"])
-        self.assertEqual(json.loads(query["filters"][0]), {"label": [f"com.docker.compose.project={project}"]})
+        self.assertEqual(query, {"all": ["1"]})
 
     def test_shared_cases(self):
         for case in CASES:
@@ -165,7 +187,8 @@ class DesktopClearanceTests(unittest.TestCase):
                 self.arrange(home, case["entries"])
                 if case["marker"]:
                     self.entry(home / MARKER)
-                result = self.verify(home)
+                config = home / "docker config" if "home-context-with-docker-config" in case["entries"] else None
+                result = self.verify(home, config=config)
                 self.assert_outcome(result, case["expected"])
                 probes = home / "probes"
                 calls = probes.read_text().splitlines() if probes.exists() else []
@@ -204,10 +227,12 @@ class DesktopClearanceTests(unittest.TestCase):
 
     def test_probes_all_fixed_candidates_on_each_call(self):
         home = self.case_home(self.temp / "fixed paths")
+        # Keep every fixed path from the pre-inode implementation in this list.
         paths = [
             SYSTEM_SOCKET,
             USER_SOCKET,
             ".docker/desktop/docker.sock",
+            f"{CONTAINER}/Data/docker.sock",
             f"{CONTAINER}/Data/docker.raw.sock",
             f"{CONTAINER}/Data/docker-cli.sock",
         ]
@@ -220,16 +245,25 @@ class DesktopClearanceTests(unittest.TestCase):
         probes = (home / "probes").read_text().splitlines()[::2]
         self.assertEqual(probes, [str(home / path) for path in paths] * 2)
 
-    def test_context_from_custom_config_and_installed_project_filter(self):
+    def test_context_from_custom_config_and_installed_project_label(self):
         home = self.case_home(self.temp / "custom config")
         daemon = home / "different.sock"
-        self.daemon(daemon, "clean")
         self.context(home, daemon, config="docker config")
-        (home / "install/current/.env").write_text("COMPOSE_PROJECT_NAME=fixture-project\n")
-        self.assert_outcome(self.verify(home, config=home / "docker config"), "pass")
-        _, default_url, _, custom_url = (home / "probes").read_text().splitlines()
-        self.assert_query(default_url)
-        self.assert_query(custom_url, "fixture-project")
+        (home / "install/current/.env").write_text('COMPOSE_PROJECT_NAME=fixture-project\nDATACORE_HOME="saved data"\n')
+        for project, image, expected in (
+            ("foreign-project", "postgres:16", "pass"),
+            ("fixture-project", "postgres:16", "docker_desktop_stack_present"),
+            ("datacore-local", "postgres:16", "docker_desktop_stack_present"),
+            ("foreign-project", "registry/team/datacore-local-runtime:old", "docker_desktop_stack_present"),
+        ):
+            with self.subTest(project=project, image=image):
+                self.daemon(daemon, "clean", containers=[{
+                    "Id": "fixture", "Image": image, "Labels": {PROJECT_LABEL: project},
+                    "Mounts": [{"Source": str(home / "elsewhere"), "Destination": "/var/lib/postgresql/data"}],
+                }])
+                self.assert_outcome(self.verify(home, config=home / "docker config"), expected)
+        for url in (home / "probes").read_text().splitlines()[1::2]:
+            self.assert_query(url)
 
     def test_real_unix_daemon_with_marker(self):
         # Keep these sockaddr_un paths short even when TMPDIR is long or symlinked.

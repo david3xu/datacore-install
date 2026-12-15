@@ -94,7 +94,7 @@ read_colima_bundle_project() (
       if (override == "" &&
           (key == "HOME" || key ~ /^DOCKER_/ || (key ~ /^COMPOSE_/ && key != "COMPOSE_PROJECT_NAME"))) override = key
       if (key == "COMPOSE_PROJECT_NAME" || key == "DATACORE_LOCAL_COMPOSE_PROJECT" ||
-          key == "DATACORE_COMPOSE_PROJECT") settings[key] = value
+          key == "DATACORE_COMPOSE_PROJECT" || key == "DATACORE_HOME") settings[key] = value
     }
     END {
       if (error != "") print error
@@ -103,7 +103,7 @@ read_colima_bundle_project() (
         project = settings["COMPOSE_PROJECT_NAME"]
         if (project == "") project = settings["DATACORE_LOCAL_COMPOSE_PROJECT"]
         if (mode == "desktop")
-          print "settings:" project "\n" settings["DATACORE_COMPOSE_PROJECT"]
+          print "settings:" project "\n" settings["DATACORE_COMPOSE_PROJECT"] "\n" settings["DATACORE_HOME"]
         else print "settings:" project
       }
     }
@@ -187,6 +187,7 @@ docker_desktop_probe_targets() (
       systemSocket,
       home + "/.docker/run/docker.sock",
       home + "/.docker/desktop/docker.sock",
+      container + "/Data/docker.sock",
       container + "/Data/docker.raw.sock",
       container + "/Data/docker-cli.sock",
     ]);
@@ -215,7 +216,9 @@ docker_desktop_probe_targets() (
       }
     }
 
-    scanContexts(config || home + "/.docker");
+    const configs = new Set([home + "/.docker"]);
+    if (config) configs.add(config);
+    for (const directory of configs) scanContexts(directory);
     for (const path of [app, home + "/Applications/Docker.app", container]) {
       try {
         fs.lstatSync(path);
@@ -237,20 +240,6 @@ docker_desktop_probe_targets() (
   ' -- "$HOME" "$1" "$2" "${DOCKER_CONFIG:-}"
 ) 2>/dev/null
 
-desktop_api_urls() (
-  bun -e '
-    const [project, settings] = process.argv.slice(-2);
-    const [installed, legacy] = settings.split("\n");
-    const active = installed || project;
-    if (!/^[A-Za-z0-9_-]+$/.test(active)) process.exit(2);
-    const projects = new Set(["datacore-local", active, legacy].filter(Boolean));
-    for (const name of projects) {
-      const filter = encodeURIComponent(JSON.stringify({ label: ["com.docker.compose.project=" + name] }));
-      console.log("http://localhost/containers/json?all=1&filters=" + filter);
-    }
-  ' -- "$1" "$2"
-) 2>/dev/null
-
 # Curl exit 7 also covers errors such as a socket disappearing or access being denied.
 desktop_api_connect_failed() {
   [ "$1" = 7 ] &&
@@ -259,34 +248,56 @@ desktop_api_connect_failed() {
 
 desktop_api_check() (
   _socket=$1
-  _urls=$2
   _probe=$(mktemp -d "${TMPDIR:-/tmp}/datacore-desktop-api.XXXXXXXX") || exit 2
   trap 'rm -f "$_probe/response" "$_probe/error"; rmdir "$_probe"' EXIT
-  while IFS= read -r _url; do
-    env -i HOME="$HOME" PATH="$PATH" LC_ALL=C /usr/bin/curl \
-      -q --fail --silent --verbose --max-time 5 --noproxy '*' --write-out '\n%{http_code}' \
-      --unix-socket "$_socket" "$_url" >"$_probe/response" 2>"$_probe/error" || {
-      if desktop_api_connect_failed "$?" "$_probe/error" && [ "$3" = socket ]; then exit 11; fi
-      exit 2
-    }
-    bun -e '
-      const { readFileSync } = require("node:fs");
+  env -i HOME="$HOME" PATH="$PATH" LC_ALL=C /usr/bin/curl \
+    -q --fail --silent --verbose --max-time 5 --noproxy '*' --write-out '\n%{http_code}' \
+    --unix-socket "$_socket" 'http://localhost/containers/json?all=1' >"$_probe/response" 2>"$_probe/error" || {
+    if desktop_api_connect_failed "$?" "$_probe/error" && [ "$2" = socket ]; then exit 11; fi
+    exit 2
+  }
+  bun -e '
+    const { readFileSync, realpathSync } = require("node:fs");
+    const { dirname, isAbsolute } = require("node:path");
+    const [project, bundle, settings, fallbackDataHome] = process.argv.slice(-4);
+    const [installed, legacy, savedDataHome] = settings.split("\n");
+    const active = installed || project;
+    if (!/^[A-Za-z0-9_-]+$/.test(active)) process.exit(2);
+    const projects = new Set(["datacore-local", active, legacy].filter(Boolean));
+    const dataHome = savedDataHome || fallbackDataHome;
+
+    function physicalPath(path) {
       try {
-        const response = readFileSync(0, "utf8");
-        if (!response.endsWith("\n200")) process.exit(2);
-        const containers = JSON.parse(response.slice(0, -4));
-        if (!Array.isArray(containers) ||
-            containers.some((container) => typeof container?.Id !== "string" || typeof container.Image !== "string")) {
-          process.exit(2);
-        }
-        process.exit(containers.length ? 10 : 0);
+        // Bun normalizes parent components before following links in the input path.
+        const [first, ...parents] = path.split(/\/\.\.(?=\/|$)/);
+        let physical = first || "/";
+        for (const suffix of parents) physical = dirname(realpathSync(physical)) + suffix;
+        return realpathSync(physical);
       } catch {
+        return path;
+      }
+    }
+
+    try {
+      const response = readFileSync(0, "utf8");
+      if (!response.endsWith("\n200")) process.exit(2);
+      const containers = JSON.parse(response.slice(0, -4));
+      if (!Array.isArray(containers) ||
+          containers.some((container) => typeof container?.Id !== "string" || typeof container.Image !== "string")) {
         process.exit(2);
       }
-    ' <"$_probe/response" 2>/dev/null || exit "$?"
-  done <<EOF
-$_urls
-EOF
+      const postgres = dataHome && physicalPath((isAbsolute(dataHome) ? dataHome : bundle + "/" + dataHome) + "/postgres");
+      const conflict = containers.some((container) =>
+        projects.has(container.Labels?.["com.docker.compose.project"]) ||
+        /(?:^|\/)datacore-local-(?:runtime|coordinator|gateway)(?=[:@]|$)/.test(container.Image) ||
+        (postgres && container.Mounts?.some(({ Source }) =>
+          typeof Source === "string" &&
+          physicalPath(Source.replace(/^\/(?:host_mnt|run\/desktop\/mnt\/host)(?=\/)/, "")) === postgres)));
+      process.exit(conflict ? 10 : 0);
+    } catch {
+      process.exit(2);
+    }
+  ' -- "$3" "$4" "$5" "$6" <"$_probe/response" 2>/dev/null
 )
 
 desktop_clearance_recorded() { [ ! -L "$1" ] && [ -f "$1" ]; }
@@ -318,7 +329,6 @@ require_no_desktop_stack() (
   _desktop_stack=0
   _desktop_trace=0
   _desktop_reachable=0
-  _urls=
   _settings=$(read_colima_bundle_project "$_bundle" desktop) || exit 1
 
   _stat_format=$(desktop_stat_format) || _desktop_unverified=1
@@ -348,11 +358,8 @@ require_no_desktop_stack() (
             continue
           }
           [ "$_identity" != "$_colima_identity" ] || continue
-          if [ -z "$_urls" ] && ! _urls=$(desktop_api_urls "$_project" "$_settings"); then
-            _desktop_unverified=1
-            continue
-          fi
-          if desktop_api_check "$_socket" "$_urls" "$_path_format"; then
+          if desktop_api_check "$_socket" "$_path_format" "$_project" "$_bundle" "$_settings" \
+            "${DATA_HOME:-${DATACORE_HOME:-}}"; then
             _desktop_reachable=1
           else
             case "$?" in
