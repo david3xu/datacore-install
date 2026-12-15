@@ -130,9 +130,10 @@ brew install colima docker
 env -u COLIMA_HOME colima start --profile default --activate=false
 ```
 
-The installer and `datacore start` start Colima if needed. They connect to the default Colima
-Docker socket under your account's home directory. They ignore `DOCKER_CONTEXT` and reject a
-`DOCKER_HOST` pointing elsewhere. On **Linux**, use native Docker Engine.
+The installer and `datacore start` select the default Colima Docker socket under your
+account's home directory. If the socket is missing, run the Colima start command above.
+They ignore `DOCKER_CONTEXT` and reject a `DOCKER_HOST` pointing elsewhere. On **Linux**,
+use native Docker Engine.
 
 If `[bundle_docker_target_override]` appears, remove the named assignment from the bundle
 `.env` file shown in the error and retry. Keep `COMPOSE_PROJECT_NAME` and its value to preserve
@@ -151,20 +152,21 @@ on Colima or in the container's `com.docker.compose.project` label.
    volume deletion disabled and disable any old startup job that could recreate the Desktop
    stack. Do this even if Docker Desktop is currently shut down, before starting with Colima.
 2. Leave Docker Desktop reachable and run the updated installer against the same install
-   root. The installer keeps the existing Datacore data directory and checks every recognized
-   Desktop socket for containers, including stopped ones, before it starts Colima.
+   root. The installer keeps the existing Datacore data directory and checks every detected
+   competing socket for containers, including stopped ones. If it reports `[colima_unavailable]`,
+   start the default Colima profile and retry.
 3. Quit Docker Desktop after the installer records clearance.
 
-`[docker_desktop_stack_running]` means Docker Desktop still has Datacore containers, which can
-include stopped containers. Complete step 1 before retrying. If you see
-`[docker_desktop_unverified]`, open Docker Desktop once so the installer can check for Datacore
-containers, and remove any it finds. A successful check with zero Datacore containers
-records clearance in `<install-root>/.docker-desktop-cleared`. Remove the marker before
-recreating any Datacore containers in Docker Desktop.
+`[docker_desktop_stack_present]` means another Docker daemon has Datacore containers,
+including stopped containers. Complete step 1 before retrying. If you see
+`[docker_desktop_unverified]`, open Docker Desktop or start the other daemon so the
+installer can verify its container list. A successful verification records clearance in
+`<install-root>/.docker-desktop-cleared`.
 
-If Docker Desktop or any of its sockets are unreachable and you have confirmed that Desktop has
-no Datacore containers, pass `--confirm-no-docker-desktop-stack` to record clearance and continue.
-Every reachable socket must return a container list with zero Datacore containers.
+If the other daemon is stopped and you have already verified that it has no Datacore
+containers, pass `--confirm-no-docker-desktop-stack` to record clearance and continue.
+The installer checks reachable sockets on every invocation, even with the marker or flag.
+A socket or probe error still blocks clearance.
 
 For the first update from 0.1.96, pass the flag directly to the updated installer. The 0.1.96 CLI
 rejects the flag. Once the updated installer is published, run this command with the same

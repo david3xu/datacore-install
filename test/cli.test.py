@@ -20,6 +20,8 @@ class CliGuardTests(unittest.TestCase):
         self.real_home = self.home
         self.socket = self.real_home / ".colima/default/docker.sock"
         self.socket.parent.mkdir(parents=True)
+        self.socket.touch()
+        self.socket.with_suffix(".sock.fixture-socket").touch()
         self.install_root = self.home / ".datacore"
         self.current = self.install_root / "current"
         self.current.mkdir(parents=True)
@@ -31,11 +33,10 @@ class CliGuardTests(unittest.TestCase):
             " /Applications/Docker.app /var/run/docker.sock",
             ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"',
         ).replace(
-            'env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl', '"$HOME/desktop-curl"',
+            'env -i HOME="$HOME" PATH="$PATH" LC_ALL=C /usr/bin/curl', '"$HOME/desktop-curl"',
         ))
         bun = self.home / "bun"
-        fs_fixture = REPO / "test/fixtures/docker-desktop-fs.cjs"
-        bun.write_text(f'#!/bin/sh\nexec node --require {shlex.quote(str(fs_fixture))} "$@"\n')
+        bun.write_text('#!/bin/sh\nexec node "$@"\n')
         bun.chmod(0o755)
         desktop_curl = self.home / "desktop-curl"
         desktop_curl.write_text("#!/bin/sh\nprintf '%s\\n200' '[]'\n")
@@ -74,8 +75,8 @@ class CliGuardTests(unittest.TestCase):
         fake_test = self.home / "test"
         fake_test.write_text('''#!/bin/sh
 # Model socket presence without binding a socket in a restricted test runner.
-if [ "$1" = -S ] && [ -f "$TEST_REAL_HOME/colima-socket-ready" ]; then
-  [ "$2" = "$TEST_REAL_HOME/.colima/default/docker.sock" ]
+if [ "$1" = -S ]; then
+  [ -f "$2" ] && [ -f "$2.fixture-socket" ]
 else
   exec /bin/test "$@"
 fi
@@ -88,7 +89,9 @@ set -eu
 test "$DOCKER_HOST" = "unix://$TEST_REAL_HOME/.colima/default/docker.sock"
 test "${DOCKER_CONTEXT+x}" != x
 case "$*" in
-  info) touch "$TEST_REAL_HOME/colima-info" ;;
+  info)
+    touch "$TEST_REAL_HOME/colima-info"
+    test -f "$TEST_REAL_HOME/colima-socket-ready" ;;
   'compose up') touch "$TEST_REAL_HOME/compose-invoked" ;;
   *) exit 99 ;;
 esac
@@ -113,7 +116,7 @@ touch "$HOME/colima-socket-ready"
     def run_cli(self, *args, **test_env):
         env = {
             **{key: value for key, value in os.environ.items()
-               if key not in ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_HOME")},
+               if key not in ("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_HOME")},
             "HOME": str(self.home),
             "TMPDIR": str(self.home),
             "PATH": f"{self.home}:{os.environ['PATH']}",
@@ -270,6 +273,8 @@ touch "$HOME/colima-socket-ready"
                 self.assertFalse(self.start_marker.exists())
 
     def test_missing_socket_or_regular_file_is_unavailable_without_a_docker_probe(self):
+        self.socket.unlink()
+        self.socket.with_suffix(".sock.fixture-socket").unlink()
         for socket_present in (False, True):
             with self.subTest(regular_file=socket_present):
                 if socket_present:

@@ -1,357 +1,281 @@
 #!/usr/bin/env python3
-"""Check the installer against the bundle README's Move from Docker Desktop to Colima rules."""
+"""Run the shipped shell and Bun clearance guard against isolated socket fixtures."""
 
 import errno
-import hashlib
 import json
 import os
 from pathlib import Path
 import socket
-import stat
 import subprocess
 import tempfile
+import threading
 import unittest
+from urllib.parse import parse_qs, urlsplit
 
 
 REPO = Path(__file__).resolve().parents[1]
 COLIMA = (REPO / "lib/colima.sh").read_text().replace(
     " /Applications/Docker.app /var/run/docker.sock",
-    ' "$HOME/system/Applications/Docker.app" "$HOME/var/run/docker.sock"',
-).replace('env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl', "desktop_curl")
-FS_FIXTURE = REPO / "test/fixtures/docker-desktop-fs.cjs"
-USER_SOCKET = ".docker/run/docker.sock"
-SYSTEM_SOCKET = "var/run/docker.sock"
+    ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"',
+)
+CURL = 'env -i HOME="$HOME" PATH="$PATH" LC_ALL=C /usr/bin/curl'
+CASES = json.loads((REPO / "test/fixtures/desktop-clearance-cases.json").read_text())
 COLIMA_SOCKET = ".colima/default/docker.sock"
+SYSTEM_SOCKET = "system/var/run/docker.sock"
+USER_SOCKET = ".docker/run/docker.sock"
 CONTAINER = "Library/Containers/com.docker.docker"
-CONTAINER_SOCKET = CONTAINER + "/Data/docker.sock"
 MARKER = "install/.docker-desktop-cleared"
-CONTAINERS_URL = "http://localhost/containers/json?all=1"
+STACK = '[{"Id":"fixture-id","Image":"fixture-image"}]'
 
 
 class DesktopClearanceTests(unittest.TestCase):
-    def setUp(self) -> None:
+    def setUp(self):
         temp = tempfile.TemporaryDirectory(prefix="desktop-clearance-")
         self.addCleanup(temp.cleanup)
         self.temp = Path(temp.name)
         self.helper = self.temp / "colima.sh"
-        self.helper.write_text(COLIMA)
+        self.helper.write_text(COLIMA.replace(CURL, "desktop_curl"))
+        self.live_helper = self.temp / "colima-live.sh"
+        self.live_helper.write_text(COLIMA)
+        # Only the AF_UNIX transport and socket type need fixtures for the table.
+        # Identity, path traversal, and all error handling still use native stat.
+        fixture_test = self.temp / "test"
+        fixture_test.write_text('#!/bin/sh\nif [ "$1" = -S ]; then [ -f "$2" ]; else exec /bin/test "$@"; fi\n')
+        fixture_test.chmod(0o755)
 
-    def case_home(self, name: str) -> Path:
-        home = self.temp / name
-        (home / "install/current").mkdir(parents=True)
-        (home / "response").write_text("[]\n200")
-        return home
+    def case_home(self, path):
+        (path / "install/current").mkdir(parents=True)
+        self.entry(path / COLIMA_SOCKET)
+        return path
 
-    def verify(self, home: Path, *, confirm: bool = False,
-               config: str | Path | None = None, context_error: str = "") -> subprocess.CompletedProcess[str]:
+    def entry(self, path, target=None):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if target is None:
+            path.touch()
+        else:
+            path.symlink_to(target)
+        return path
+
+    def context(self, home, endpoint, *, config=".docker", name="fixture"):
+        path = self.entry(home / config / "contexts/meta" / name / "meta.json")
+        path.write_text(json.dumps({"Name": name, "Endpoints": {"docker": {"Host": f"unix://{endpoint}"}}}))
+
+    def verify(self, home, *, confirm=False, live=False, config=None):
+        path = os.environ["PATH"]
         env = {
             "HOME": str(home),
-            "PATH": os.environ["PATH"],
-            "TEST_HELPER": str(self.helper),
-            "TEST_FS": str(FS_FIXTURE),
-            "TEST_DESKTOP_CONTEXT_ERROR": context_error,
+            "PATH": path if live else f"{self.temp}:{path}",
+            "TEST_HELPER": str(self.live_helper if live else self.helper),
+            "TEST_REPLIES": str(self.temp),
             "INSTALLER_CONFIRMED_NO_DESKTOP_STACK": str(int(confirm)),
         }
+        if "TMPDIR" in os.environ:
+            env["TMPDIR"] = os.environ["TMPDIR"]
         if config is not None:
             env["DOCKER_CONFIG"] = str(config)
         return subprocess.run(["sh", "-eu", "-c", r"""
             die() { printf '%s\n' "$@" >&2; exit 1; }
             id() { printf 'fixture:*:1:1::0:0:Fixture:%s:/bin/sh\n' "$HOME"; }
-            bun() { command bun --preload "$TEST_FS" "$@"; }
             desktop_curl() {
-              test "$1:$2:$3:$4:$5:$6:$7:$8:$9" = '-q:--fail:--silent:--max-time:5:--noproxy:*:--write-out:\n%{http_code}'
+              test "$1:$2:$3:$4:$5:$6:$7:$8:$9" = '-q:--fail:--silent:--verbose:--max-time:5:--noproxy:*:--write-out'
               shift 9
-              test "$1" = --unix-socket
-              printf '%s\n' "$2" "$3" >> "$HOME/probes"
-              if [ -f "$2.response" ]; then cat "$2.response"; else cat "$HOME/response"; fi
-              if [ -f "$2.status" ]; then return "$(cat "$2.status")"; fi
+              test "$1:$2" = '\n%{http_code}:--unix-socket'
+              printf '%s\n' "$3" "$4" >> "$HOME/probes"
+              identity=$(desktop_socket_identity "$(desktop_stat_format)" "$3")
+              reply=$TEST_REPLIES/$identity
+              if [ -f "$reply.error" ]; then cat "$reply.error" >&2; fi
+              cat "$reply.response"
+              return "$(cat "$reply.status")"
             }
             . "$TEST_HELPER"
-            require_no_desktop_stack requested "$HOME/install"
+            require_no_desktop_stack datacore-local "$HOME/install"
         """], cwd=home, env=env, capture_output=True, text=True)
 
-    def make_socket(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.touch()
-        path.with_name(path.name + ".fixture-socket").touch()
+    def daemon(self, path, response):
+        self.entry(path)
+        body, code, status, error = {
+            "active": (STACK, "200", 0, ""),
+            "clean": ("[]", "200", 0, ""),
+            "timeout": ("", "000", 28, ""),
+            "http-000": ("", "000", 52, ""),
+            "malformed": ('[{"Id":1}]', "200", 0, ""),
+            "binary-malformed": ("[]\0", "200", 0, ""),
+            "connect-error": ("", "000", 7, "Permission denied"),
+            "stopped": ("", "000", 7, "Connection refused"),
+        }[response]
+        identity = path.stat()
+        reply = self.temp / f"{identity.st_dev}:{identity.st_ino}"
+        reply.with_suffix(".response").write_text(f"{body}\n{code}")
+        reply.with_suffix(".status").write_text(str(status))
+        if error:
+            reply.with_suffix(".error").write_text(f"* Immediate connect fail for {path}: {error}\n")
 
-    def link(self, path: Path, target: str) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.symlink_to(target)
+    def arrange(self, home, entries):
+        for index, kind in enumerate(entries):
+            if kind == "missing-colima":
+                (home / COLIMA_SOCKET).unlink()
+            elif kind == "colima-symlink":
+                self.entry(home / SYSTEM_SOCKET, home / COLIMA_SOCKET)
+            elif kind in ("colima-parent-chain", "desktop-parent-chain"):
+                physical = home / (".colima/default" if kind.startswith("colima") else "desktop")
+                (physical / "nested").mkdir(parents=True)
+                self.entry(home / "relay", physical / "nested")
+                self.entry(home / SYSTEM_SOCKET, "../../../relay/../docker.sock")
+                if kind.startswith("desktop"):
+                    self.daemon(physical / "docker.sock", "active")
+            elif kind == "dangling-symlink":
+                self.entry(home / SYSTEM_SOCKET, home / "missing.sock")
+            elif kind == "non-directory":
+                self.entry(home / "not-directory")
+                self.entry(home / SYSTEM_SOCKET, home / "not-directory/child")
+            elif kind == "symlink-loop":
+                self.entry(home / SYSTEM_SOCKET, "docker.sock")
+            elif kind == "case-insensitive-desktop":
+                stored = home / CONTAINER / "Data/docker.sock"
+                alias = home / CONTAINER.swapcase() / "dATA/docker.sock"
+                self.daemon(stored, "active")
+                # On case-sensitive filesystems, create an independently named socket fixture.
+                if not alias.exists():
+                    self.daemon(alias, "active")
+                self.context(home, alias)
+            elif kind == "desktop-trace":
+                (home / "Applications/Docker.app").mkdir(parents=True)
+            else:
+                path = home / (USER_SOCKET if index == 0 else f".docker/desktop/docker.sock")
+                self.daemon(path, kind)
 
-    def context(self, config: Path, directory: str, content: str) -> None:
-        path = config / "contexts/meta" / directory / "meta.json"
-        path.parent.mkdir(parents=True)
-        path.write_text(content)
-
-    def assert_clearance(self, home: Path, *targets: Path) -> None:
-        marker = home / MARKER
-        self.assertTrue(stat.S_ISREG(marker.lstat().st_mode))
-        self.assertEqual(marker.stat().st_size, 0)
-        self.assertEqual(list(marker.parent.glob(marker.name + ".*")), [])
-        self.assert_probes(home, *targets)
-
-    def assert_probes(self, home: Path, *targets: Path) -> None:
-        self.assertEqual((home / "probes").read_text().splitlines(),
-                         [value for target in targets for value in (str(target.resolve()), CONTAINERS_URL)])
-
-    def test_clearance_checks_all_sockets_before_applying_confirmation(self) -> None:
-        cases = (
-            ("offline", "active", False, False),
-            ("offline", "active", True, False),
-            ("active", "empty", True, False),
-            ("offline", "offline", False, False),
-            ("offline", "offline", True, True),
-            ("empty", "empty", False, True),
-            ("empty", "offline", False, False),
-            ("empty", "offline", True, True),
-            ("empty", "timeout", False, False),
-            ("empty", "timeout", True, False),
-            ("empty", "empty reply", True, False),
-        )
-        failed_replies = {"offline": 7, "timeout": 28, "empty reply": 52}
-        for index, (first, second, confirm, cleared) in enumerate(cases):
-            with self.subTest(first=first, second=second, confirm=confirm):
-                home = self.case_home(f"multiple {index}")
-                targets = (home / USER_SOCKET, home / CONTAINER_SOCKET)
-                for target, reply in zip(targets, (first, second)):
-                    self.make_socket(target)
-                    if reply in failed_replies:
-                        target.with_suffix(".sock.status").write_text(f"{failed_replies[reply]}\n")
-                        target.with_suffix(".sock.response").write_text("\n000")
-                    elif reply == "active":
-                        target.with_suffix(".sock.response").write_text(
-                            '[{"Id":"stopped","Image":"datacore-local-runtime"}]\n200')
-                self.link(home / SYSTEM_SOCKET, "../../" + USER_SOCKET)
-                result = self.verify(home, confirm=confirm)
-                if cleared:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assert_clearance(home, *targets)
-                else:
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    error = "docker_desktop_stack_running" if "active" in (first, second) else "docker_desktop_unverified"
-                    self.assertIn(f"[{error}]", result.stderr)
-                    self.assertFalse(os.path.lexists(home / MARKER))
-                    self.assert_probes(home, *targets)
-
-    def test_desktop_context_socket_is_probed_with_the_default_paths(self) -> None:
-        home = self.case_home("context socket")
-        default_socket = home / USER_SOCKET
-        context_path = CONTAINER + "/Data/alternate.sock"
-        context_socket = home / context_path
-        for target in (default_socket, context_socket):
-            self.make_socket(target)
-        self.context(home / ".docker", "desktop", json.dumps({"Name": "desktop-linux", "Endpoints": {
-            "docker": {"Host": f"unix://{context_socket}"},
-        }}))
-        result = self.verify(home)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_clearance(home, default_socket, context_socket)
-
-    def test_readme_socket_rules_follow_the_final_target(self) -> None:
-        # The README names three probe paths but classifies the actual socket at the end of the chain.
-        cases = (
-            ("Desktop link", {SYSTEM_SOCKET: "../../" + USER_SOCKET}, USER_SOCKET, True),
-            ("Desktop container link", {SYSTEM_SOCKET: "../bridge", "var/bridge": "../" + CONTAINER + "/Data/alternate.sock"},
-             CONTAINER + "/Data/alternate.sock", True),
-            ("Desktop Data socket", {}, CONTAINER + "/Data/docker.sock", True),
-            ("direct Colima link", {USER_SOCKET: "../../" + COLIMA_SOCKET}, COLIMA_SOCKET, False),
-            ("chained var run to Docker run to Colima",
-             {SYSTEM_SOCKET: "../../" + USER_SOCKET, USER_SOCKET: "../../" + COLIMA_SOCKET}, COLIMA_SOCKET, False),
-            ("regular file at the user socket path", {}, None, False),
-            ("DOCKER_CONFIG is dev null", {}, None, False),
-        )
-        for name, links, target, desktop in cases:
-            with self.subTest(rule=name):
-                home = self.case_home(name)
-                for path, link in links.items():
-                    self.link(home / path, link)
-                if target:
-                    self.make_socket(home / target)
-                if name == "regular file at the user socket path":
-                    (home / USER_SOCKET).parent.mkdir(parents=True)
-                    (home / USER_SOCKET).touch()
-                result = self.verify(home, config="/dev/null" if name == "DOCKER_CONFIG is dev null" else None)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                if desktop:
-                    self.assert_clearance(home, home / target)
-                else:
-                    self.assertFalse(os.path.lexists(home / MARKER))
-                    self.assertFalse((home / "probes").exists())
-
-    def socket_behind_directory_link(self, source: str) -> tuple[Path, Path]:
-        home = self.case_home(source)
-        target = home / CONTAINER / "Data/alternate.sock"
-        (target.parent / "nested/deep").mkdir(parents=True)
-        self.link(home / "a/link-dir", "../" + CONTAINER + "/Data/nested/deep")
-        route = "a/link-dir/../../alternate.sock"
-        if source == "system socket":
-            self.link(home / SYSTEM_SOCKET, "../../" + route)
-        else:
-            self.context(home / ".docker", "desktop", json.dumps({"Name": "desktop", "Endpoints": {
-                "docker": {"Host": f"unix://{home / route}"},
-            }}))
-        return home, target
-
-    def test_socket_behind_directory_link_with_parent_components(self) -> None:
-        for source in ("system socket", "context socket"):
-            with self.subTest(source=source):
-                home, target = self.socket_behind_directory_link(source)
-                self.make_socket(target)
-                result = self.verify(home)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_clearance(home, target)
-
-    def test_live_socket_behind_symlink_chain(self) -> None:
-        home, target = self.socket_behind_directory_link("system socket")
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            # Bind by basename to stay within the UNIX socket address length limit.
-            cwd = Path.cwd()
-            os.chdir(target.parent)
-            try:
-                listener.bind(target.name)
-            except OSError as error:
-                if error.errno == errno.EPERM:
-                    self.skipTest("The test runner forbids binding AF_UNIX sockets")
-                raise
-            finally:
-                os.chdir(cwd)
-            listener.listen()
-            result = self.verify(home)
+    def assert_outcome(self, result, expected):
+        if expected == "pass":
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assert_clearance(home, target)
+        else:
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn(f"[{expected}]", result.stderr)
 
-    def test_unresolved_socket_chains_are_unverified_even_with_confirmation(self) -> None:
-        cases = (
-            ("dangling socket", {SYSTEM_SOCKET: "../../" + USER_SOCKET, USER_SOCKET: "missing.sock"}),
-            ("dangling directory link", {SYSTEM_SOCKET: "../bridge/docker.sock", "var/bridge": "missing"}),
-            ("directory link loop", {SYSTEM_SOCKET: "../bridge/docker.sock", "var/bridge": "relay",
-                                     "var/relay": "bridge"}),
-        )
-        for name, links in cases:
-            with self.subTest(case=name):
-                home = self.case_home(name)
-                for path, target in links.items():
-                    self.link(home / path, target)
-                result = self.verify(home, confirm=True)
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("[docker_desktop_unverified]", result.stderr)
-                self.assertFalse(os.path.lexists(home / MARKER))
-                self.assertFalse((home / "probes").exists())
+    def assert_query(self, url, project="datacore-local"):
+        parts = urlsplit(url)
+        self.assertEqual(parts.path, "/containers/json")
+        query = parse_qs(parts.query)
+        self.assertEqual(query["all"], ["1"])
+        self.assertEqual(json.loads(query["filters"][0]), {"label": [f"com.docker.compose.project={project}"]})
 
-    def test_socket_chain_counts_directory_and_leaf_hops_together(self) -> None:
-        for total in (40, 41):
-            with self.subTest(hops=total):
-                # Exclude any TMPDIR alias from the fixture's hop count.
-                home = self.case_home(f"hops {total}").resolve()
-                target = home / CONTAINER / "Data/alternate.sock"
-                self.make_socket(target)
-                self.link(home / "bridge", CONTAINER + "/Data")
-                self.link(home / SYSTEM_SOCKET, "../../bridge/hop-1")
-                leaf_hops = total - 2
-                for hop in range(1, leaf_hops + 1):
-                    next_entry = "alternate.sock" if hop == leaf_hops else f"hop-{hop + 1}"
-                    self.link(target.parent / f"hop-{hop}", next_entry)
-                result = self.verify(home, confirm=True)
-                if total == 40:
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assert_clearance(home, target)
-                else:
-                    self.assertEqual(result.returncode, 1, result.stderr)
-                    self.assertIn("[docker_desktop_unverified]", result.stderr)
-                    self.assertFalse(os.path.lexists(home / MARKER))
-                    self.assertFalse((home / "probes").exists())
-
-    def test_readme_trace_entries_and_context_rules(self) -> None:
-        # A dangling app or container entry counts. A hashed Desktop context needs a meta.json entry.
-        trace_entries = (
-            "system/Applications/Docker.app",
-            "Applications/Docker.app",
-            CONTAINER,
-            *(".docker/contexts/meta/" + hashlib.sha256(name.encode()).hexdigest() + "/meta.json"
-              for name in ("desktop", "desktop-linux")),
-        )
-        for index, entry in enumerate(trace_entries):
-            with self.subTest(entry=entry):
-                home = self.case_home(f"entry {index}")
-                self.link(home / entry, "missing")
-                if entry == CONTAINER:
-                    # Even a broken container directory counts as an installed app entry.
-                    self.assertFalse((home / entry).exists())
+    def test_shared_cases(self):
+        for case in CASES:
+            with self.subTest(case=case["name"]):
+                home = self.case_home(self.temp / case["name"])
+                self.arrange(home, case["entries"])
+                if case["marker"]:
+                    self.entry(home / MARKER)
                 result = self.verify(home)
-                self.assertIn("[docker_desktop_unverified]", result.stderr)
-                self.assertFalse(os.path.lexists(home / MARKER))
-                self.assertFalse((home / "probes").exists())
+                self.assert_outcome(result, case["expected"])
+                probes = home / "probes"
+                calls = probes.read_text().splitlines() if probes.exists() else []
+                self.assertEqual(len(calls), 2 * case["probes"])
+                for url in calls[1::2]:
+                    self.assert_query(url)
+                if case["name"] == "colima-only":
+                    self.assertFalse((home / MARKER).exists())
+                if case["name"] == "trace-with-clean":
+                    self.assertTrue((home / MARKER).is_file())
 
-        home = self.case_home("context names")
-        config = home / "separate docker config"
-        self.make_socket(home / COLIMA_SOCKET)
-        for config_dir in (home / ".docker", config):
-            clean_result = self.verify(home, config=config.name)
-            self.assertEqual(clean_result.returncode, 0, clean_result.stderr)
-            self.context(config_dir, "renamed", '{"Name":"desktop","Endpoints":{"docker":{"Host":"unix://~/.colima/default/docker.sock"}}}')
-            result = self.verify(home, config=config.name)
-            self.assertIn("[docker_desktop_unverified]", result.stderr)
-            self.assertFalse((home / "probes").exists())
-            (config_dir / "contexts/meta/renamed/meta.json").unlink()
+    def test_confirmation_applies_only_to_stopped_daemons(self):
+        for state, expected in (("stopped", "pass"), ("active", "docker_desktop_stack_present"),
+                                ("timeout", "docker_desktop_unverified")):
+            with self.subTest(state=state):
+                home = self.case_home(self.temp / state)
+                self.daemon(home / USER_SOCKET, state)
+                self.assert_outcome(self.verify(home, confirm=True), expected)
+                self.assertEqual((home / MARKER).is_file(), state == "stopped")
 
-        self.context(config, "other", '{"Name":"other","Endpoints":{"docker":{"Host":"unix://~/.colima/default/docker.sock"}}}')
-        self.context(config, "relative", '{"Endpoints":{"docker":{"Host":"unix://.docker/run/docker.sock"}}}')
-        self.context(config, "malformed", "{")
-        result = self.verify(home, config=config)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(os.path.lexists(home / MARKER))
-        for error in ("EACCES", "EIO"):
-            with self.subTest(error=error):
-                result = self.verify(home, config=config, context_error=error)
-                self.assertIn("[docker_desktop_unverified]", result.stderr)
-                self.assertFalse(os.path.lexists(home / MARKER))
+    def test_binary_response_cannot_clear_a_daemon(self):
+        home = self.case_home(self.temp / "binary response")
+        self.entry(home / MARKER)
+        self.daemon(home / USER_SOCKET, "binary-malformed")
+        self.assert_outcome(self.verify(home), "docker_desktop_unverified")
 
-    def test_readme_api_checks_project_image_and_postgres_mount(self) -> None:
-        home = self.case_home("api")
-        self.make_socket(home / USER_SOCKET)
-        bundle = home / "install/current"
-        (bundle / "data/postgres").mkdir(parents=True)
-        (bundle / "data-link").symlink_to("data")
-        config = bundle / ".env"
-        config.write_text('DATACORE_LOCAL_COMPOSE_PROJECT=installed\nDATACORE_HOME="data-link"\n')
-        conflicts = (
-            *({"Labels": {"com.docker.compose.project": project}} for project in ("installed", "datacore-local")),
-            {"Image": "example.com/project/datacore-local-runtime:fixture"},
-            {"Image": "example.com/project/datacore-local-coordinator@sha256:fixture"},
-            {"Image": "datacore-local-gateway"},
-            *({"Mounts": [{"Source": prefix + str(bundle / "data/postgres")}]} for prefix in
-              ("", "/host_mnt", "/run/desktop/mnt/host")),
-        )
-        for conflict in conflicts:
-            with self.subTest(conflict=conflict):
-                (home / "response").write_text(json.dumps([{"Id": "stopped", "Image": "other", **conflict}]) + "\n200")
-                result = self.verify(home)
-                self.assertIn("[docker_desktop_unverified]", result.stderr)
-                self.assertFalse(os.path.lexists(home / MARKER))
+    def test_context_socket_with_line_breaks_is_probed(self):
+        home = self.case_home(self.temp / "multiline endpoint")
+        socket_path = home / "other\nsocket\n"
+        self.context(home, socket_path)
+        self.entry(home / MARKER)
+        self.daemon(socket_path, "active")
+        self.assert_outcome(self.verify(home), "docker_desktop_stack_present")
+        self.daemon(socket_path, "stopped")
+        self.assert_outcome(self.verify(home), "docker_desktop_unverified")
 
-        config.write_text('DATACORE_COMPOSE_PROJECT=legacy\nDATACORE_HOME="data-link"\n')
-        (home / "response").write_text(
-            '[{"Id":"stopped","Image":"other","Labels":{"com.docker.compose.project":"legacy"}}]\n200')
-        self.assertIn("[docker_desktop_stack_running]", self.verify(home).stderr)
-        self.assertFalse(os.path.lexists(home / MARKER))
-        config.write_text('COMPOSE_PROJECT_NAME=installed\nDATACORE_HOME="data-link"\n')
-        for response in ("[]\n204", "[]\n500", "{}\n200", "[{}]\n200", "malformed\n200"):
-            with self.subTest(response=response):
-                (home / "response").write_text(response)
-                self.assertIn("[docker_desktop_unverified]", self.verify(home).stderr)
-                self.assertFalse(os.path.lexists(home / MARKER))
+    def test_probes_all_fixed_candidates_on_each_call(self):
+        home = self.case_home(self.temp / "fixed paths")
+        paths = [
+            SYSTEM_SOCKET,
+            USER_SOCKET,
+            ".docker/desktop/docker.sock",
+            f"{CONTAINER}/Data/docker.raw.sock",
+            f"{CONTAINER}/Data/docker-cli.sock",
+        ]
+        for path in paths:
+            self.daemon(home / path, "clean")
+        self.assert_outcome(self.verify(home), "pass")
+        self.assertTrue((home / MARKER).is_file())
+        self.daemon(home / paths[-1], "active")
+        self.assert_outcome(self.verify(home), "docker_desktop_stack_present")
+        probes = (home / "probes").read_text().splitlines()[::2]
+        self.assertEqual(probes, [str(home / path) for path in paths] * 2)
 
-        (home / "probes").unlink()
-        (home / "response").write_text('[{"Id":"other","Image":"datacore-local-runtime-extra","Labels":{"com.docker.compose.project":"requested"}}]\n200')
-        self.link(home / MARKER, "../response")
-        result = self.verify(home)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_clearance(home, home / USER_SOCKET)
-        (home / USER_SOCKET).unlink()
-        (home / "Applications/Docker.app").mkdir(parents=True)
-        self.assertEqual(self.verify(home).returncode, 0)
-        self.assert_clearance(home, home / USER_SOCKET)
+    def test_context_from_custom_config_and_installed_project_filter(self):
+        home = self.case_home(self.temp / "custom config")
+        daemon = home / "different.sock"
+        self.daemon(daemon, "clean")
+        self.context(home, daemon, config="docker config")
+        (home / "install/current/.env").write_text("COMPOSE_PROJECT_NAME=fixture-project\n")
+        self.assert_outcome(self.verify(home, config=home / "docker config"), "pass")
+        _, default_url, _, custom_url = (home / "probes").read_text().splitlines()
+        self.assert_query(default_url)
+        self.assert_query(custom_url, "fixture-project")
+
+    def test_real_unix_daemon_with_marker(self):
+        # Keep these sockaddr_un paths short even when TMPDIR is long or symlinked.
+        with tempfile.TemporaryDirectory(prefix="dc.", dir="/tmp") as directory:
+            home = self.case_home(Path(directory))
+            colima_path = home / COLIMA_SOCKET
+            colima_path.unlink()
+            other = home / USER_SOCKET
+            other.parent.mkdir(parents=True)
+            self.entry(home / MARKER)
+            with socket.socket(socket.AF_UNIX) as colima, socket.socket(socket.AF_UNIX) as daemon:
+                try:
+                    colima.bind(str(colima_path))
+                    daemon.bind(str(other))
+                except OSError as error:
+                    if error.errno in (errno.EACCES, errno.EPERM):
+                        self.skipTest("sandbox denies AF_UNIX bind")
+                    raise
+                daemon.listen()
+                daemon.settimeout(8)
+                queries = []
+                stop = threading.Event()
+
+                def serve():
+                    with daemon.accept()[0] as client:
+                        with client.makefile("rb") as request:
+                            queries.append(request.readline().decode().split()[1])
+                            while request.readline() not in (b"\r\n", b""):
+                                pass
+                        client.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(STACK)}\r\n\r\n{STACK}".encode())
+                    with daemon.accept()[0]:
+                        stop.wait(8)
+
+                worker = threading.Thread(target=serve, daemon=True)
+                worker.start()
+                try:
+                    self.assert_outcome(self.verify(home, live=True), "docker_desktop_stack_present")
+                    self.assertEqual(len(queries), 1)
+                    self.assert_query(queries[0])
+                    self.assert_outcome(self.verify(home, live=True), "docker_desktop_unverified")
+                finally:
+                    stop.set()
+                    worker.join(8)
+            self.assert_outcome(self.verify(home, live=True), "pass")
+            (home / MARKER).unlink()
+            self.assert_outcome(self.verify(home, live=True), "docker_desktop_unverified")
 
 
 if __name__ == "__main__":

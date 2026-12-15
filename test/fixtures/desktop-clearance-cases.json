@@ -1,0 +1,23 @@
+[
+  {"name":"colima-only","entries":[],"marker":false,"expected":"pass","probes":0},
+  {"name":"missing-colima","entries":["missing-colima"],"marker":false,"expected":"colima_unavailable","probes":0},
+  {"name":"colima-symlink","entries":["colima-symlink"],"marker":false,"expected":"pass","probes":0},
+  {"name":"colima-parent-chain","entries":["colima-parent-chain"],"marker":false,"expected":"pass","probes":0},
+  {"name":"desktop-parent-chain","entries":["desktop-parent-chain"],"marker":true,"expected":"docker_desktop_stack_present","probes":1},
+  {"name":"dangling-symlink","entries":["dangling-symlink"],"marker":false,"expected":"pass","probes":0},
+  {"name":"non-directory","entries":["non-directory"],"marker":false,"expected":"pass","probes":0},
+  {"name":"symlink-loop","entries":["symlink-loop"],"marker":true,"expected":"docker_desktop_unverified","probes":0},
+  {"name":"case-insensitive-desktop","entries":["case-insensitive-desktop"],"marker":true,"expected":"docker_desktop_stack_present","probes":1},
+  {"name":"active-with-marker","entries":["active"],"marker":true,"expected":"docker_desktop_stack_present","probes":1},
+  {"name":"timeout-with-marker","entries":["timeout"],"marker":true,"expected":"docker_desktop_unverified","probes":1},
+  {"name":"http-000-with-marker","entries":["http-000"],"marker":true,"expected":"docker_desktop_unverified","probes":1},
+  {"name":"malformed-with-marker","entries":["malformed"],"marker":true,"expected":"docker_desktop_unverified","probes":1},
+  {"name":"connect-error-with-marker","entries":["connect-error"],"marker":true,"expected":"docker_desktop_unverified","probes":1},
+  {"name":"stopped-with-marker","entries":["stopped"],"marker":true,"expected":"pass","probes":1},
+  {"name":"stopped-without-marker","entries":["stopped"],"marker":false,"expected":"docker_desktop_unverified","probes":1},
+  {"name":"stopped-and-clean","entries":["stopped","clean"],"marker":false,"expected":"docker_desktop_unverified","probes":2},
+  {"name":"stopped-and-active","entries":["stopped","active"],"marker":true,"expected":"docker_desktop_stack_present","probes":2},
+  {"name":"trace-without-marker","entries":["desktop-trace"],"marker":false,"expected":"docker_desktop_unverified","probes":0},
+  {"name":"trace-with-marker","entries":["desktop-trace"],"marker":true,"expected":"pass","probes":0},
+  {"name":"trace-with-clean","entries":["desktop-trace","clean"],"marker":false,"expected":"pass","probes":1}
+]

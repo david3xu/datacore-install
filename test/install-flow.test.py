@@ -22,7 +22,7 @@ WORKFLOW = (REPO / ".github/workflows/install.yml").read_text()
 FIXTURE_COLIMA = (REPO / "lib/colima.sh").read_text().replace(
     " /Applications/Docker.app /var/run/docker.sock",
     ' "$HOME/system/Applications/Docker.app" "$HOME/system/var/run/docker.sock"',
-).replace('env -i HOME="$HOME" PATH="$PATH" /usr/bin/curl', '"$HOME/desktop-curl"')
+).replace('env -i HOME="$HOME" PATH="$PATH" LC_ALL=C /usr/bin/curl', '"$HOME/desktop-curl"')
 
 
 def function(name):
@@ -34,7 +34,7 @@ def function(name):
 
 def shell(code, home, *, tmpdir=None):
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith("DATACORE_") and k not in ("DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_HOME")}
+           if not k.startswith("DATACORE_") and k not in ("DOCKER_CONFIG", "DOCKER_HOST", "DOCKER_CONTEXT", "COLIMA_HOME")}
     env.update(HOME=str(home), TMPDIR=str(home if tmpdir is None else tmpdir))
     return subprocess.run(
         ["sh", "-c", "set -eu\n" + code], cwd=REPO, env=env,
@@ -171,6 +171,8 @@ class InstallFlowTests(unittest.TestCase):
 
     def prepare_upgrade(self, previous_version="0.1.96", candidate_version="0.1.97"):
         colima_socket = self.home / ".colima/default/docker.sock"
+        colima_socket.parent.mkdir(parents=True)
+        colima_socket.touch()
         root = self.home / "install"
         previous = root / "versions" / f"datacore-local-edition-{previous_version}"
         target = self.home / f"datacore-local-edition-{candidate_version}"
@@ -203,13 +205,18 @@ class InstallFlowTests(unittest.TestCase):
             path.chmod(0o755)
 
         executable(self.home / "curl", 'case "$*" in */health) exit 0;; *) exit 97;; esac\n')
-        executable(self.home / "bun",
-                   f'exec node --require {shlex.quote(str(REPO / "test/fixtures/docker-desktop-fs.cjs"))} "$@"\n')
+        executable(self.home / "bun", 'exec node "$@"\n')
         executable(self.home / "desktop-curl", r"""
-            test "$*" = "-q --fail --silent --max-time 5 --noproxy * --write-out \n%{http_code} --unix-socket $(cd -P "$HOME" && pwd -P)/.docker/run/docker.sock http://localhost/containers/json?all=1"
+            test "$1:$2:$3:$4:$5:$6:$7:$8:$9" = '-q:--fail:--silent:--verbose:--max-time:5:--noproxy:*:--write-out'
             shift 9
-            printf '%s\n' "$2 $3" >> "$HOME/desktop-probes"
-            test ! -f "$HOME/desktop-lost" || exit 7
+            test "$1:$2" = '\n%{http_code}:--unix-socket'
+            test "$3" = "$HOME/.docker/run/docker.sock"
+            case "$4" in http://localhost/containers/json\?all=1\&filters=*) ;; *) exit 98 ;; esac
+            printf '%s\n' "$3 http://localhost/containers/json?all=1" >> "$HOME/desktop-probes"
+            if [ -f "$HOME/desktop-lost" ] || [ "${TEST_DESKTOP_DOWN:-0}" = 7 ]; then
+              printf '%s\n' "* Immediate connect fail for $3: Connection refused" >&2
+              exit 7
+            fi
             if [ "${TEST_DESKTOP_DOWN:-0}" != 0 ]; then
               printf '\n000'
               exit "$TEST_DESKTOP_DOWN"
@@ -257,7 +264,7 @@ class InstallFlowTests(unittest.TestCase):
         """)
         executable(self.home / "test", f"""
             if [ "$1" = -S ]; then
-              [ "$2" = {shlex.quote(str(colima_socket))} ]
+              [ "$2" = {shlex.quote(str(colima_socket))} ] || [ -f "$2.fixture-socket" ]
             else
               exec /bin/test "$@"
             fi
@@ -973,14 +980,14 @@ class InstallFlowTests(unittest.TestCase):
                     fixture, MISSING_CLI, desktop, args=("--confirm-no-docker-desktop-stack",),
                 )
                 self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-                self.assertIn("[docker_desktop_stack_running]", failed.stderr)
-                self.assertIn("Stop and remove that stack in Docker Desktop", failed.stderr)
+                self.assertIn("[docker_desktop_stack_present]", failed.stderr)
+                self.assertIn("Stop and remove that stack on the other daemon", failed.stderr)
                 self.assertFalse((self.home / "calls").exists())
                 self.assertFalse((self.home / "docker-routing").exists())
                 self.assertFalse(os.path.lexists(root / ".docker-desktop-cleared"))
         probes = (self.home / "desktop-probes").read_text().splitlines()
         self.assertEqual(probes, [
-            f"{self.home.resolve()}/.docker/run/docker.sock http://localhost/containers/json?all=1",
+            f"{self.home}/.docker/run/docker.sock http://localhost/containers/json?all=1",
         ] * 2)
         self.assertEqual((root / "current").resolve(), previous.resolve())
         self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
@@ -992,32 +999,23 @@ class InstallFlowTests(unittest.TestCase):
         )
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         self.assertIn("start colima", (self.home / "calls").read_text())
-        self.assertEqual((self.home / "desktop-probes").read_text().splitlines(), probes + probes[:1])
+        self.assertEqual((self.home / "desktop-probes").read_text().splitlines(), probes + probes[:1] * 4)
         self.assertFalse((root / ".pre-update-backup").exists())
         self.assert_desktop_clearance(root)
 
-    def test_desktop_app_or_context_requires_a_verified_socket(self):
+    def test_desktop_app_requires_a_verified_socket(self):
         fixture = self.prepare_upgrade()
         root, _, _, _, _ = fixture
         app = self.home / "Applications/Docker.app"
         app.mkdir(parents=True)
         offline = "export TEST_PLATFORM=macos TEST_DESKTOP_DOWN=7"
-        for trace in ("app", "context"):
-            with self.subTest(trace=trace):
-                if trace == "context":
-                    app.rmdir()
-                    metadata = self.home / ".docker/contexts/meta/fixture/meta.json"
-                    metadata.parent.mkdir(parents=True)
-                    metadata.write_text('{"Name":"desktop-linux"}')
-                outcome = self.run_transactional_startup(
-                    fixture, MISSING_CLI, offline,
-                )
-                self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
-                self.assertIn("[docker_desktop_unverified]", outcome.stderr)
-                self.assertIn("Open Docker Desktop", outcome.stderr)
-                self.assertFalse((root / ".pre-update-backup").exists())
-                self.assertFalse((self.home / "calls").exists())
-                self.assertFalse(os.path.lexists(root / ".docker-desktop-cleared"))
+        outcome = self.run_transactional_startup(fixture, MISSING_CLI, offline)
+        self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
+        self.assertIn("[docker_desktop_unverified]", outcome.stderr)
+        self.assertIn("Open Docker Desktop", outcome.stderr)
+        self.assertFalse((root / ".pre-update-backup").exists())
+        self.assertFalse((self.home / "calls").exists())
+        self.assertFalse(os.path.lexists(root / ".docker-desktop-cleared"))
         self.assertFalse((self.home / "desktop-probes").exists())
 
         self.make_desktop_socket()
@@ -1077,8 +1075,7 @@ class InstallFlowTests(unittest.TestCase):
         (root / ".install-lock").rmdir()
         (self.home / "cli-staging").unlink()
         (root / "bin/lib/colima.sh").write_text(
-            FIXTURE_COLIMA.replace("desktop_api_connect_failed()", "desktop_api_unreachable()")
-            .replace('desktop_api_connect_failed "$?"', 'desktop_api_unreachable "$?"')
+            FIXTURE_COLIMA.replace("desktop_socket_identity", "older_desktop_socket_identity")
             .replace("${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}", "0")
         )
         (self.home / "Applications/Docker.app").mkdir(parents=True)
@@ -1530,10 +1527,9 @@ class InstallFlowTests(unittest.TestCase):
         self.assertIn("stop candidate", (self.home / "calls").read_text().splitlines())
         self.assertIn("colima-daemon stop", (self.home / "docker-actions").read_text().splitlines())
         probes = (self.home / "desktop-probes").read_text().splitlines()
-        self.assertTrue(probes)
         self.assertEqual(probes, [
-            f"{self.home.resolve()}/.docker/run/docker.sock http://localhost/containers/json?all=1",
-        ])
+            f"{self.home}/.docker/run/docker.sock http://localhost/containers/json?all=1",
+        ] * 4)
 
     def test_recover_stops_candidate_and_update_refuses_to_relaunch_with_desktop_conflict(self):
         fixture = self.prepare_upgrade()
@@ -1552,7 +1548,7 @@ class InstallFlowTests(unittest.TestCase):
         self.assertIn("colima-daemon stop", (self.home / "docker-actions").read_text()[len(actions):].splitlines())
         refused = self.run_transactional_startup(fixture, MISSING_CLI, conflict, via_cli=True)
         self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
-        self.assertIn("[docker_desktop_stack_running]", refused.stderr)
+        self.assertIn("[docker_desktop_stack_present]", refused.stderr)
         self.assertEqual(marker.read_text(), state)
         self.assertEqual((self.home / "stack-state").read_text(), "stopped\n")
 
