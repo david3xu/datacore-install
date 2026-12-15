@@ -27,6 +27,32 @@ export DATACORE_ACCEPT_EULA=1
 curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh | sh
 ```
 
+## Upgrade from 0.1.95
+
+1. Run `datacore backup` and confirm it succeeds. The 0.1.95 archive omits
+   Coordinator configuration. Save a private copy of
+   `$DATACORE_HOME/coordinator/` separately, including `executors.json` and
+   `dispatch-filter.json`. Also save the bundle's `generated/coordinator.env`.
+2. On macOS, run `./stop-host-worker-bridge.sh` from the 0.1.95 bundle. Confirm
+   the bridge listener is down before running `datacore update`.
+3. Run `datacore update` once the public installer points to `v0.1.96`.
+4. Enter the active 0.1.96 bundle with
+   `cd -P "${DATACORE_INSTALL_ROOT:-$HOME/.datacore}/current"`. Run
+   `./datacore dispatch status` to see `held (<reason>)`. When ready to resume
+   dispatch for a project, run `./datacore dispatch release --only-project <id>`
+   there.
+
+If the update fails after changing the stack, it automatically rolls back to
+the previous bundle. Dispatch stays held, with saved scope and VM-only
+exclusions preserved. On macOS, the 0.1.95 bridge stays stopped. If you return
+to 0.1.95 and need the bridge, run `./start-host-worker-bridge.sh` from that
+bundle.
+
+In 0.1.96, durable receipts record when each worker run launches and ends
+(R-2, #95), and Runtime authorizes each worker launch once (B-2c, #98).
+Verdicts can include reported check results (R-3a, #99). See the
+[v0.1.96 release notes](RELEASES/v0.1.96.md) for the full list of changes.
+
 ## What you need first
 
 **Docker.** That is the only prerequisite. If you have [colima](https://github.com/abiosoft/colima)
@@ -330,7 +356,7 @@ act on the right stack.
 | `datacore worker add <name>` | enable a worker CLI, family, or one exact model |
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
-| `datacore update` | fetch the latest release and upgrade in place, rolling back on failure |
+| `datacore update` | fetch the latest release and upgrade in place, with automatic rollback if the update fails after changing the stack |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 
 ## Giving Datacore model access
