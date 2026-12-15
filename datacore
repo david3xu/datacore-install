@@ -101,6 +101,10 @@ run_installer() {
   printf 'Fetching the installer from %s\n\n' "$INSTALLER_URL"
   _tmp=$(mktemp) || die "Could not create a temporary file."
   curl -fsSL --retry 3 -o "$_tmp" "$INSTALLER_URL" || { rm -f "$_tmp"; die "Could not download the installer from $INSTALLER_URL"; }
+  if [ -e "$ROOT/.pre-update-backup" ] || [ -L "$ROOT/.pre-update-backup" ]; then
+    DATACORE_VERSION="${DATACORE_VERSION:-latest}"
+    export DATACORE_VERSION
+  fi
   if sh "$_tmp"; then _status=0; else _status=$?; fi
   rm -f "$_tmp"
   exit "$_status"
@@ -139,8 +143,8 @@ Data:
   restore     restore from a backup
 
 Lifecycle:
-  update      fetch the latest release and upgrade in place, rolling back on failure
-  recover     finish recovery of an interrupted update
+  update      upgrade in place or retry a failed update
+  recover     recover an interrupted update [--restore-backup to go back]
   uninstall   remove containers, AI client entries, the login agent and the install
               (--purge-data also deletes your data, --purge-images the loaded images)
 
@@ -200,10 +204,10 @@ EOF
     esac
     with_install_lock restore run_bundle_script restore restore-datacore-local.sh "$@"
     ;;
-  update)    require_no_recovery; run_installer "$@" ;;
+  update)    run_installer "$@" ;;
   recover)
     case "${1:-}" in
-      -h|--help) printf 'Usage: datacore recover\n'; exit 0 ;;
+      -h|--help) printf 'Usage: datacore recover [--restore-backup]\n'; exit 0 ;;
     esac
     with_install_lock recover run_lib_script update-recovery.sh "$@"
     ;;

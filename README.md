@@ -78,7 +78,7 @@ the install you updated and run its retry command.
 The command uses the current bundle's generated snippet and reports the
 result from the helper's exit code. Restart Claude Desktop after the merge succeeds.
 
-## Update and rollback
+## Update and recovery
 
 Starting with the 0.1.97 installer, an update checks free space, stops the previous stack, and
 snapshots its data and Coordinator configuration. The previous stack stays stopped as the
@@ -86,26 +86,30 @@ candidate takes over. Same-version reinstalls use the same backup path. A fresh 
 no data skips the backup. The installer keeps the three most recent pre-update archives under
 `<install-root>/backups/`, including the archive in use.
 
-If an update is interrupted, run `datacore recover`. The installer records each startup phase
-on disk and uses it to decide what to do.
+If the update fails before the candidate launches, the previous version continues running or
+restarts automatically with its existing data. After a crash, `datacore recover` uses the recorded
+phase to restart the previous version, finish a committed update, or stop an uncommitted candidate.
+The installer considers an update committed once readiness passes, the bundle promotes `current`,
+and it records the candidate as the last good version.
 
-| Last recorded phase | Recovery action |
-| --- | --- |
-| Preparing or backup taken | The candidate never launched. Start the previous version with its existing data. |
-| Candidate launching | The candidate may have migrated the database and never passed readiness. Stop it, verify and stage the backup, then restore and check the previous version. |
-| Candidate ready | The candidate passed readiness. Keep it current, preserve its data, and clear the marker. Use `datacore start` if it is stopped. |
+If the candidate may have started, `[update_failed_after_start]` names the pre-update archive.
+Datacore stops the candidate and blocks ordinary start commands and the macOS login agent until
+recovery succeeds. You have two choices.
 
-Restore verifies the archive and extracts it beside the live data before moving anything. It then
-renames the live directory aside and puts the verified copy in its place. The displaced data stays
-at the reported `<data-home>.recovery-*/displaced` path. You can remove that copy after the previous
-version passes readiness and you have reviewed what to keep. These directories are retained
-separately from archive rotation.
+- `datacore update` retries with the same release or a newer one, using the existing database and
+  keeping the original backup.
+- `datacore recover --restore-backup` goes back to the snapshot, replacing changes made since it
+  was taken. This uses the previous bundle's compatible restore command to preserve the current
+  dispatch state and restore PostgreSQL with its container ownership. The installer starts the
+  previous version, checks readiness, and then lifts the recovery hold. The archive is kept.
 
-While recovery is pending, commands that can start services report `[rollback_recovery_pending]`
-and the macOS login agent is disarmed. If recovery fails, keep the reported backup, marker, and
-any displaced data. Address the error in the reported log and retry `datacore recover`. If a hard
-crash left `<install-root>/.install-lock` behind, confirm the installer and its helpers have exited,
-remove the empty lock directory with `rmdir`, then run `datacore recover`.
+Stock 0.1.95 and 0.1.96 bundles need a compatible restore helper before they can be used for explicit
+recovery. The installer reports `[update_restore_unsupported]` if the helper is missing. Keep the
+archive and use `datacore update` to fix forward, or obtain the restore helper for your previous release.
+
+Run `datacore recover` again if the macOS login agent needs to be reloaded. If a hard crash left
+`<install-root>/.install-lock` behind, confirm the installer and its helpers have exited, remove the
+empty lock directory with `rmdir`, then run `datacore recover`.
 
 ## What you need first
 
@@ -410,8 +414,8 @@ act on the right stack.
 | `datacore worker add <name>` | enable a worker CLI, family, or one exact model |
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
-| `datacore update` | fetch the latest release and upgrade in place with [automatic rollback](#update-and-rollback) on startup failure |
-| `datacore recover` | finish an interrupted update using its recorded phase |
+| `datacore update` | upgrade in place or [fix forward](#update-and-recovery) after a failed update |
+| `datacore recover [--restore-backup]` | recover an interrupted update or explicitly restore the pre-update backup |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 
 ## Giving Datacore model access

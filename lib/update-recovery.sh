@@ -1,5 +1,5 @@
 #!/bin/sh
-# Installer-owned recovery for an interrupted update.
+# Recover or hold an interrupted installer update under the install lock.
 
 update_env_value() {
   _value=$(sed -nE "s/^[[:space:]]*(export[[:space:]]+)?$2[[:space:]]*=[[:space:]]*//p" "$1" |
@@ -33,10 +33,12 @@ write_update_phase() (
   state_tmp=$(mktemp "$UPDATE_STATE.XXXXXXXX") || exit 1
   trap 'rm -f "$state_tmp"' EXIT
   printf '%s\n' "$1" "$PREVIOUS_DIR" "$BUNDLE_DIR" "$DATA_HOME" "$COMPOSE_PROJECT" \
-    "$PRE_UPDATE_BACKUP" "$BACKUP_DIGEST" "$BACKUP_LAYOUT" "$RESTORE_DIR" > "$state_tmp" &&
+    "$PRE_UPDATE_BACKUP" "$BACKUP_DIGEST" > "$state_tmp" &&
     sync_recovery_path "$state_tmp" && mv -f "$state_tmp" "$UPDATE_STATE" &&
     sync_recovery_path "$INSTALL_ROOT"
 )
+
+update_pending() { [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; }
 
 read_update_state() {
   [ ! -L "$UPDATE_STATE" ] && {
@@ -46,139 +48,101 @@ read_update_state() {
     IFS= read -r DATA_HOME &&
     IFS= read -r COMPOSE_PROJECT &&
     IFS= read -r PRE_UPDATE_BACKUP &&
-    IFS= read -r BACKUP_DIGEST &&
-    IFS= read -r BACKUP_LAYOUT &&
-    IFS= read -r RESTORE_DIR
+    IFS= read -r BACKUP_DIGEST
   } < "$UPDATE_STATE" || return 1
+  # A marker from the former whole-tree swap must never authorize a start or retry.
+  [ -z "$(sed -n '9p' "$UPDATE_STATE")" ] || return 1
   case "$UPDATE_PHASE" in
-    preparing|backup-taken|candidate-launching|candidate-ready|restore-staged|previous-starting) ;;
+    preparing|backup-taken|candidate-launching|candidate-ready|restoring|previous-starting|previous-restored) ;;
     *) return 1 ;;
   esac
   case "$DATA_HOME" in /?*) ;; *) return 1 ;; esac
   [ -n "$PREVIOUS_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ -n "$COMPOSE_PROJECT" ]
 }
 
+require_update_state() {
+  read_update_state || die "[rollback_state_invalid] Could not use the recovery state at $UPDATE_STATE." \
+    "Keep the marker, archives and any recovery directories for inspection."
+  DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
+}
+
+candidate_promotion_complete() {
+  _bundle_current="$(dirname "$BUNDLE_DIR")/current"
+  [ -L "$_bundle_current" ] && [ "$(cd "$_bundle_current" && pwd -P)" = "$BUNDLE_DIR" ] &&
+    [ "$(cat "$DATA_HOME/.last-good-bundle")" = "$BUNDLE_DIR" ]
+}
+
 recovery_failed() {
   die "[$1] $2" \
     "Pre-update backup: ${PRE_UPDATE_BACKUP:-not yet recorded}" \
-    "Full output: $RECOVERY_LOG" "Retry with: datacore recover"
+    "Full output: $RECOVERY_LOG" "Retry with: datacore recover${RECOVERY_OPTION:+ $RECOVERY_OPTION}"
 }
 
 stop_update_stack() (
   cd "$1" && COMPOSE_PROFILES=litellm ./stop-datacore-local.sh
 )
 
-stage_update_restore() {
-  # The checksum is from the installer snapshot, published before any candidate start.
+stop_recovery_stack() {
+  # The bundle stops host helpers and runs Compose stop. A failed upgrade may
+  # have reverted its .env. Check the recorded project directly for survivors.
+  stop_update_stack "$1" >> "$RECOVERY_LOG" 2>&1 ||
+    warn "The stop helper for ${1##*/} failed. See $RECOVERY_LOG."
+  _running=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>> "$RECOVERY_LOG") || return 1
+  if [ -n "$_running" ]; then
+    printf '%s\n' "$_running" | while IFS= read -r _container; do
+      docker stop "$_container" >> "$RECOVERY_LOG" 2>&1 || exit 1
+    done || return 1
+    _running=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>> "$RECOVERY_LOG") || return 1
+    [ -z "$_running" ] || return 1
+  fi
+}
+
+hold_update_stack() {
+  # Attempt both: an agent error must not prevent stopping the containers.
+  _hold_error=''
+  suspend_update_login_agent || _hold_error="Could not disarm the login agent."
+  stop_recovery_stack "$BUNDLE_DIR" || _hold_error="$_hold_error Could not confirm that the candidate containers stopped."
+  [ -z "$_hold_error" ]
+}
+
+update_failed_after_start() {
+  _message="The candidate may have migrated the database. Datacore is stopped and recovery is pending."
+  if ! hold_update_stack; then
+    _message="The candidate may have migrated the database. Recovery is pending. $_hold_error"
+  fi
+  die "[update_failed_after_start] $_message" \
+    "Pre-update backup: $PRE_UPDATE_BACKUP" \
+    "Retry the update with: datacore update" \
+    "Go back using the backup with: datacore recover --restore-backup" \
+    "Full output: $RECOVERY_LOG"
+}
+
+restore_previous_backup() {
+  RECOVERY_OPTION=--restore-backup
+  hold_update_stack ||
+    recovery_failed rollback_stop_failed "$_hold_error"
   [ -n "$BACKUP_DIGEST" ] && [ -f "$PRE_UPDATE_BACKUP" ] &&
-    [ "$(sha256_of "$PRE_UPDATE_BACKUP")" = "$BACKUP_DIGEST" ] || return 1
-  RESTORE_DIR=$(mktemp -d "$DATA_HOME.recovery-XXXXXXXX") || return 1
-  _incoming="$RESTORE_DIR/incoming"
-  if ! mkdir "$_incoming" || ! tar -xpzf "$PRE_UPDATE_BACKUP" -C "$_incoming" ||
-    ! verify_snapshot_layout "$_incoming" || ! sync_recovery_path "$_incoming" recursive ||
-    ! sync_recovery_path "$RESTORE_DIR" || ! sync_recovery_path "$(dirname "$DATA_HOME")"; then
-    rm -rf "$RESTORE_DIR"
-    return 1
+    [ "$(sha256_of "$PRE_UPDATE_BACKUP")" = "$BACKUP_DIGEST" ] ||
+    recovery_failed rollback_restore_failed "The recorded pre-update archive is missing or failed checksum verification."
+  # This is a bundle capability check. Legacy restore helpers can delete data
+  # before extraction, overwrite dispatch state or extract PGDATA as the host user.
+  if ! (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --supports-installer-restore) >> "$RECOVERY_LOG" 2>&1; then
+    die "[update_restore_unsupported] The previous bundle has no compatible recovery restore." \
+      "Keep the pre-update backup: $PRE_UPDATE_BACKUP" \
+      "Retry with datacore update or obtain a compatible restore helper for the previous bundle." \
+      "Full output: $RECOVERY_LOG"
   fi
-  # All extraction, validation and staging writes precede the first live rename.
-  write_update_phase restore-staged
-}
-
-verify_snapshot_layout() {
-  [ -d "$1" ] && [ ! -L "$1" ] || return 1
-  case "$BACKUP_LAYOUT" in
-    database)
-      [ -d "$1/postgres" ] && [ ! -L "$1/postgres" ] &&
-        [ ! -e "$1/postgres/postmaster.pid" ] && [ ! -L "$1/postgres/postmaster.pid" ] &&
-        [ ! -L "$1/coordinator" ] && [ ! -L "$1/coordinator/executors.json" ] &&
-        [ -f "$1/coordinator/executors.json" ] && [ -s "$1/coordinator/executors.json" ]
-      ;;
-    files) [ ! -e "$1/postgres" ] && [ ! -L "$1/postgres" ] ;;
-    *) return 1 ;;
-  esac
-}
-
-rename_data_directory() {
-  # mv can fall back to copy-and-delete across devices. A mounted data directory
-  # must fail here with its contents intact when rename(2) is unavailable.
-  DATACORE_RENAME_SOURCE="$1" DATACORE_RENAME_DESTINATION="$2" bun -e '
-    require("node:fs").renameSync(process.env.DATACORE_RENAME_SOURCE, process.env.DATACORE_RENAME_DESTINATION);
-  '
-}
-
-swap_update_restore() {
-  case "$RESTORE_DIR" in "$DATA_HOME".recovery-????????) ;; *) return 1 ;; esac
-  [ -d "$RESTORE_DIR" ] && [ ! -L "$RESTORE_DIR" ] || return 1
-  _incoming="$RESTORE_DIR/incoming"
-  _displaced="$RESTORE_DIR/displaced"
-  printf 'Displaced live data: %s\n' "$_displaced"
-  # The marker precedes both renames. The three paths show which rename completed
-  # if the installer was interrupted. Never extract again once the swap has begun.
-  if [ -d "$_incoming" ]; then
-    verify_snapshot_layout "$_incoming" || return 1
-    if [ ! -e "$_displaced" ]; then
-      [ -d "$DATA_HOME" ] && [ ! -L "$DATA_HOME" ] &&
-        rename_data_directory "$DATA_HOME" "$_displaced" &&
-        sync_recovery_path "$RESTORE_DIR" && sync_recovery_path "$(dirname "$DATA_HOME")" || return 1
-    fi
-    [ -d "$_displaced" ] && [ ! -e "$DATA_HOME" ] && [ ! -L "$DATA_HOME" ] || return 1
-    if ! rename_data_directory "$_incoming" "$DATA_HOME"; then
-      # Restore the original name when possible. The staged backup remains available.
-      [ -e "$DATA_HOME" ] || rename_data_directory "$_displaced" "$DATA_HOME" || true
-      return 1
-    fi
+  write_update_phase restoring ||
+    recovery_failed rollback_state_failed "Could not record the requested restore."
+  if ! (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh "$PRE_UPDATE_BACKUP") >> "$RECOVERY_LOG" 2>&1; then
+    stop_recovery_stack "$PREVIOUS_DIR" || warn "Could not stop the previous stack."
+    recovery_failed rollback_restore_failed "The previous bundle could not restore the archive."
   fi
-  [ -d "$_displaced" ] && verify_snapshot_layout "$DATA_HOME" &&
-    sync_recovery_path "$RESTORE_DIR" && sync_recovery_path "$(dirname "$DATA_HOME")" &&
-    write_update_phase previous-starting
+  write_update_phase previous-restored ||
+    recovery_failed rollback_state_failed "Could not record the completed restore."
 }
 
-resume_update() {
-  read_update_state || die "[rollback_state_invalid] Could not read $UPDATE_STATE." \
-    "Keep the marker and archives. Determine which version last reached readiness before restoring any data."
-  DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
-  case "$UPDATE_PHASE" in
-    preparing|backup-taken)
-      info "The candidate never launched. Starting the previous version with its existing data."
-      write_update_phase previous-starting ||
-        recovery_failed rollback_state_failed "Could not record that the previous version can start."
-      ;;
-    candidate-ready)
-      point_current_at "$BUNDLE_DIR"
-      # The bundle normally records last-good immediately after the readiness callback.
-      _last_good=$(mktemp "$DATA_HOME/.last-good-bundle.XXXXXXXX") &&
-        printf '%s\n' "$BUNDLE_DIR" > "$_last_good" &&
-        sync_recovery_path "$_last_good" &&
-        sync_recovery_path "$(dirname "$BUNDLE_DIR")" &&
-        mv -f "$_last_good" "$DATA_HOME/.last-good-bundle" ||
-        recovery_failed rollback_state_failed "The candidate passed readiness. Could not record it as last good."
-      sync_recovery_path "$DATA_HOME" ||
-        recovery_failed rollback_state_failed "The candidate passed readiness. Could not sync its last-good record."
-      finish_update_recovery
-      resume_update_login_agent "$BUNDLE_DIR"
-      ok "The candidate passed readiness and remains current. Run datacore start if it is stopped."
-      return 0
-      ;;
-    candidate-launching)
-      info "The candidate may have migrated the data and did not reach readiness. Restoring the pre-update snapshot."
-      point_current_at "$BUNDLE_DIR"
-      stop_update_stack "$BUNDLE_DIR" >> "$RECOVERY_LOG" 2>&1 ||
-        recovery_failed rollback_stop_failed "Could not stop the candidate for database rollback."
-      if [ -e "$DATA_HOME/postgres/postmaster.pid" ]; then
-        recovery_failed rollback_stop_failed "The candidate still has a PostgreSQL postmaster.pid after stopping. Verify that PostgreSQL stopped cleanly."
-      fi
-      stage_update_restore >> "$RECOVERY_LOG" 2>&1 ||
-        recovery_failed rollback_restore_failed "Could not extract and verify the backup. The stack is stopped and live data is intact."
-      swap_update_restore ||
-        recovery_failed rollback_restore_failed "Could not finish the verified data swap. Keep both recovery directories."
-      ;;
-    restore-staged)
-      swap_update_restore ||
-        recovery_failed rollback_restore_failed "Could not finish the verified data swap. Keep both recovery directories."
-      ;;
-  esac
-
-  point_current_at "$PREVIOUS_DIR"
+start_previous_version() {
   for _image in "$PREVIOUS_DIR"/images/*.tar; do
     [ -f "$_image" ] || continue
     docker load -i "$_image" >> "$RECOVERY_LOG" 2>&1 ||
@@ -192,21 +156,61 @@ resume_update() {
     fi
     DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh
   ) >> "$RECOVERY_LOG" 2>&1; then
-    stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1 || warn "Could not stop the previous stack."
+    stop_recovery_stack "$PREVIOUS_DIR" || warn "Could not stop the previous stack."
     recovery_failed rollback_start_failed "The previous version could not start."
   fi
   if ! (cd "$PREVIOUS_DIR" && BUNDLE_DIR="$PREVIOUS_DIR" check_startup) >> "$RECOVERY_LOG" 2>&1; then
-    stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1 || warn "Could not stop the previous stack."
+    stop_recovery_stack "$PREVIOUS_DIR" || warn "Could not stop the previous stack."
     recovery_failed rollback_readiness_failed "The previous version failed readiness checks."
   fi
+  (point_current_at "$PREVIOUS_DIR") ||
+    recovery_failed rollback_state_failed "Could not select the previous version."
+  _last_good=$(mktemp "$DATA_HOME/.last-good-bundle.XXXXXXXX") &&
+    printf '%s\n' "$PREVIOUS_DIR" > "$_last_good" && sync_recovery_path "$_last_good" &&
+    mv -f "$_last_good" "$DATA_HOME/.last-good-bundle" && sync_recovery_path "$DATA_HOME" ||
+    recovery_failed rollback_state_failed "Could not record the previous version as last good."
   finish_update_recovery
-  resume_update_login_agent
-  if [ -n "$RESTORE_DIR" ]; then
-    ok "Rollback restored the database and verified $(basename "$PREVIOUS_DIR") is ready."
-    info "Displaced live data retained at $RESTORE_DIR/displaced"
-  else
-    ok "The previous version passed readiness. Its data was left in place."
-  fi
+}
+
+resume_update() {
+  require_update_state
+  case "$UPDATE_PHASE" in
+    preparing|backup-taken|previous-starting)
+      [ -z "${RECOVERY_OPTION:-}" ] ||
+        die "[update_restore_not_needed] The candidate never launched. Run datacore recover."
+      suspend_update_login_agent ||
+        recovery_failed update_login_agent_failed "Could not disarm the macOS login agent."
+      info "The candidate never launched. Starting the previous version with its existing data."
+      write_update_phase previous-starting ||
+        recovery_failed rollback_state_failed "Could not record that the previous version can start."
+      start_previous_version
+      ok "The previous version passed readiness. Its data was left in place."
+      ;;
+    candidate-ready)
+      if ! candidate_promotion_complete ||
+        [ "$(cd "$INSTALL_ROOT/current" && pwd -P)" != "$BUNDLE_DIR" ]; then
+        write_update_phase candidate-launching ||
+          recovery_failed rollback_state_failed "Could not record the incomplete promotion."
+        update_failed_after_start
+      fi
+      finish_update_recovery
+      ok "The candidate passed readiness and remains current. Run datacore start if it is stopped."
+      ;;
+    candidate-launching|restoring)
+      if [ "${RECOVERY_OPTION:-}" != --restore-backup ]; then
+        if [ "$UPDATE_PHASE" = candidate-launching ]; then update_failed_after_start; fi
+        die "[update_restore_pending] Finish the selected restore with: datacore recover --restore-backup"
+      fi
+      restore_previous_backup
+      # Fall through to previous-restored on the next recover if startup fails.
+      start_previous_version
+      ok "The previous version passed readiness after restoring $PRE_UPDATE_BACKUP."
+      ;;
+    previous-restored)
+      start_previous_version
+      ok "The previous version passed readiness after restoring $PRE_UPDATE_BACKUP."
+      ;;
+  esac
 }
 
 login_agent_paths() {
@@ -216,63 +220,76 @@ login_agent_paths() {
   LOGIN_DOMAIN="gui/$(id -u)"
 }
 
+login_agent_loaded() {
+  launchctl print "$LOGIN_DOMAIN/$LOGIN_LABEL" >/dev/null 2>&1 ||
+    launchctl list 2>/dev/null | grep -qF "$LOGIN_LABEL"
+}
+
 suspend_update_login_agent() {
   [ "${PLATFORM_OS:-}" = macos ] || return 0
   login_agent_paths
+  # Removing the on-disk registration prevents a fresh login from loading it.
   if [ -f "$LOGIN_PLIST" ]; then
     [ ! -e "$SUSPENDED_PLIST" ] && mv "$LOGIN_PLIST" "$SUSPENDED_PLIST" || return 1
   fi
-  # Remove the on-disk registration first so logging out and back in cannot reload it.
-  if ! launchctl bootout "$LOGIN_DOMAIN/$LOGIN_LABEL" >/dev/null 2>&1 &&
-    [ -f "$SUSPENDED_PLIST" ]; then
-    launchctl unload "$SUSPENDED_PLIST" >/dev/null 2>&1 || true
-    _loaded_agents=$(launchctl list 2>/dev/null) || return 1
-    if printf '%s\n' "$_loaded_agents" | grep -qF "$LOGIN_LABEL"; then return 1; fi
-  fi
-  if launchctl print "$LOGIN_DOMAIN/$LOGIN_LABEL" >/dev/null 2>&1 ||
-    launchctl list 2>/dev/null | grep -qF "$LOGIN_LABEL"; then
-    return 1
+  if login_agent_loaded; then
+    launchctl bootout "$LOGIN_DOMAIN/$LOGIN_LABEL" >/dev/null 2>&1 ||
+      launchctl unload "$SUSPENDED_PLIST" >/dev/null 2>&1 || return 1
+    if login_agent_loaded; then return 1; fi
   fi
   if [ -f "$SUSPENDED_PLIST" ]; then
     sync_recovery_path "$SUSPENDED_PLIST" && sync_recovery_path "$INSTALL_ROOT" &&
-      sync_recovery_path "$(dirname "$LOGIN_PLIST")"
+      sync_recovery_path "$(dirname "$LOGIN_PLIST")" || return 1
   fi
 }
 
 resume_update_login_agent() {
+  [ "${PLATFORM_OS:-}" = macos ] || return 0
   login_agent_paths
-  [ -f "$SUSPENDED_PLIST" ] || return 0
-  if [ "$#" -gt 0 ]; then
+  if [ -f "$SUSPENDED_PLIST" ]; then
     _launcher="$INSTALL_ROOT/current/support/launchd/start-datacore-local-login.sh"
-    if [ ! -x "$_launcher" ] ||
-      ! plutil -replace ProgramArguments.0 -string "$_launcher" "$SUSPENDED_PLIST"; then
-      warn "Could not retarget the login agent to $1. Saved plist: $SUSPENDED_PLIST"
-      return 0
-    fi
+    [ -x "$_launcher" ] && [ ! -e "$LOGIN_PLIST" ] &&
+      plutil -replace ProgramArguments.0 -string "$_launcher" "$SUSPENDED_PLIST" &&
+      mv "$SUSPENDED_PLIST" "$LOGIN_PLIST" &&
+      sync_recovery_path "$LOGIN_PLIST" && sync_recovery_path "$(dirname "$LOGIN_PLIST")" &&
+      sync_recovery_path "$INSTALL_ROOT" || return 1
   fi
-  if [ -e "$LOGIN_PLIST" ] || ! mv "$SUSPENDED_PLIST" "$LOGIN_PLIST"; then
-    warn "Could not put back the login agent at $LOGIN_PLIST. Saved plist: $SUSPENDED_PLIST"
-    return 0
-  fi
-  launchctl bootstrap "$LOGIN_DOMAIN" "$LOGIN_PLIST" >/dev/null 2>&1 ||
-    warn "Could not reload the login agent. It can load at your next login."
+  [ -f "$LOGIN_PLIST" ] || return 0
+  login_agent_loaded ||
+    { launchctl bootstrap "$LOGIN_DOMAIN" "$LOGIN_PLIST" >/dev/null 2>&1 && login_agent_loaded; }
+}
+
+repair_update_login_agent() {
+  resume_update_login_agent ||
+    die "[update_login_agent_failed] Could not reload the macOS login agent." \
+      "Retry with: datacore recover"
 }
 
 finish_update_recovery() {
-  # Sync the selected bundle, restored data and readiness before unblocking start paths.
-  sync_recovery_path "$INSTALL_ROOT" && rm -f "$UPDATE_STATE" && sync_recovery_path "$INSTALL_ROOT" ||
+  # If interrupted after clearing the hold, recover can repair the saved or unloaded plist.
+  sync_recovery_path "$INSTALL_ROOT" && rm -f "$UPDATE_STATE" ||
     recovery_failed rollback_state_failed "Could not clear the recovery marker."
+  repair_update_login_agent
+  sync_recovery_path "$INSTALL_ROOT" ||
+    recovery_failed rollback_state_failed "Could not sync the cleared recovery marker."
 }
 
 recover_main() {
   set -eu
-  [ "$#" -eq 0 ] || { printf 'Usage: datacore recover\n' >&2; exit 2; }
+  case "$#:${1:-}" in 0:|1:--restore-backup) ;; *) printf 'Usage: datacore recover [--restore-backup]\n' >&2; exit 2 ;; esac
+  RECOVERY_OPTION=${1:-}
   INSTALL_ROOT=$DATACORE_INSTALL_ROOT
   BIN_DIR="$INSTALL_ROOT/bin"
   UPDATE_STATE="$INSTALL_ROOT/.pre-update-backup"
-  [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ] ||
-    { printf 'No update recovery is pending.\n'; exit 0; }
   B='' D='' R=''
+  die() { printf '%s\n' "$@" >&2; exit 1; }
+  PLATFORM_OS=linux
+  if [ "$(uname -s)" = Darwin ]; then PLATFORM_OS=macos; fi
+  if ! update_pending; then
+    repair_update_login_agent
+    printf 'No update recovery is pending.\n'
+    return
+  fi
   . "$BIN_DIR/lib/update-startup.sh"
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   resume_update

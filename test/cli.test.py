@@ -89,7 +89,7 @@ class CliGuardTests(unittest.TestCase):
 
     def test_recovery_blocks_any_wrapper_path_that_can_start_services(self):
         (self.install_root / ".pre-update-backup").write_text("candidate-launching\n")
-        for args in (("start",), ("update",), ("backup",), ("restore", "archive.tar.gz"),
+        for args in (("start",), ("backup",), ("restore", "archive.tar.gz"),
                      ("worker", "sync"), ("project", "link"), ("uninstall",)):
             with self.subTest(args=args):
                 result = self.run_cli(*args)
@@ -98,6 +98,19 @@ class CliGuardTests(unittest.TestCase):
                 self.assertIn("datacore recover", result.stderr)
         for marker in (self.start_marker, self.fetch_marker, self.backup_marker, self.restore_marker):
             self.assertFalse(marker.exists())
+
+    def test_update_can_fetch_a_fix_forward_installer_while_start_is_held(self):
+        (self.install_root / ".pre-update-backup").write_text("candidate-launching\n")
+        fake_curl = self.home / "curl"
+        fake_curl.write_text(
+            '#!/bin/sh\n'
+            'test "$4" = -o || exit 99\n'
+            'printf "%s\\n" \'test "$DATACORE_VERSION" = latest\' > "$5"\n'
+        )
+        result = self.run_cli("update")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.install_root / ".pre-update-backup").exists())
+        self.assertFalse(self.start_marker.exists())
 
 
 if __name__ == "__main__":

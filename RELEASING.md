@@ -17,7 +17,7 @@ them until its published assets actually carry them.
 Ship the database-aware installer with 0.1.97. Runtime 0.1.96 enforces the migration ledger, so it
 cannot start on a database that has committed migrations 007 (run alarms) and 008 (bridge readiness).
 When changing the bundle updater or its Compose commands, verify the installer still prevents the
-bundle's internal rollback from restarting the previous stack before the database restore. Publish
+bundle's internal rollback from restarting the previous stack after candidate launch. Publish
 the updated `datacore` and `update-recovery.sh` assets together with the 0.1.97 bundle. The installer
 requires both before starting an update with existing data.
 
@@ -25,15 +25,32 @@ Use this text in the Datacore 0.1.97 release notes.
 
 > Local Edition updates and same-version reinstalls now snapshot the database and Coordinator
 > configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
-> with no data skips the snapshot. If a candidate may have migrated the database and startup
-> fails, the installer stops it and verifies the extracted snapshot before swapping data
-> directories. It checks that the previous release starts and reports where the displaced data
-> was kept. If the update is interrupted, `datacore recover` uses the recorded phase to restart
-> the previous version, complete a rollback, or keep a candidate that already passed readiness.
-> The command wrapper and macOS login agent block starts while recovery is pending. The installer
-> retains the three most recent pre-update archives.
+> with no data skips the snapshot. An early failure lets the previous release run with its
+> existing data. Once the candidate may have started, a failed update stops the stack and prints
+> the backup path. Retry with `datacore update` to keep the existing database, or choose
+> `datacore recover --restore-backup` to go back to the snapshot using a compatible restore helper
+> from the previous release. The restore preserves the destination dispatch state, keeps the
+> archive, and lifts the start hold once the previous version passes readiness. The command
+> wrapper and macOS login agent block starts while recovery is pending. The installer retains
+> the three most recent pre-update archives.
 
 ### Datacore 0.1.97 bundle handoff
+
+Run the Startup callback before promoting the bundle's `current` link and writing
+`.last-good-bundle`. Return an error if either commit step fails. The installer verifies both
+after the bundle returns and then publishes its own `current` link and records the completed phase.
+
+Explicit recovery invokes `restore-datacore-local.sh <archive>` from the previous bundle.
+The helper must accept the stopped installer snapshot, a gzip tar archive rooted at the data
+directory with no bundle manifest. It must preserve the destination dispatch state, handle
+PostgreSQL ownership inside the container environment, return with services stopped, and retain
+the archive. Advertise this with a side-effect-free `restore-datacore-local.sh --supports-installer-restore`
+probe that exits zero, including before any Docker setup. Stock 0.1.95 and 0.1.96 lack that
+contract. Provide compatible previous-bundle helpers for those versions before advertising
+explicit restore for their users. Test against an installer archive with Coordinator config, a
+destination dispatch hold set after the snapshot, and container-owned PostgreSQL data.
+
+### macOS login launcher
 
 In `deploy/local-edition/support/launchd/start-datacore-local-login.ts`, resolve the install root
 from `env.DATACORE_INSTALL_ROOT` when supplied. Otherwise derive it from the lexical bundle path.
