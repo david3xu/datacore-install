@@ -3,43 +3,20 @@
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT = Path(__file__).resolve().parents[1] / "lib" / "connect.sh"
 NODE = shutil.which("node")
 SCOPES = "events:read,events:write,facts:read,tasks:read,tasks:write"
 
 
-class Runtime(BaseHTTPRequestHandler):
-    """Stands in for the Runtime's /mcp endpoint and records what each request carried."""
-    seen = []
-
-    def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode()
-        Runtime.seen.append({"headers": dict(self.headers), "body": body})
-        msg = json.loads(body)
-        if "id" not in msg:
-            self.send_response(202); self.end_headers(); return
-        if msg.get("method") == "explode":
-            self.send_response(500); self.end_headers(); self.wfile.write(b"boom"); return
-        reply = json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"echo": msg.get("method")}}).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
-        self.wfile.write(reply)
-
-    def log_message(self, *a):
-        pass
-
-
 class Fixture:
-    def __init__(self, root, port):
+    def __init__(self, root):
         self.root = root
         self.home = root / "home"; self.home.mkdir()
         self.data = root / "data"
@@ -49,8 +26,22 @@ class Fixture:
         current = root / "versions" / "datacore-local-edition-test"
         current.mkdir(parents=True)
         (root / "current").symlink_to(current)
-        (current / ".env").write_text(f"DATACORE_HOME={self.data}\nDATACORE_HTTP_PORT={port}\n")
-        (self.bin / "bun").symlink_to(NODE)
+        (current / ".env").write_text(f"DATACORE_HOME={self.data}\nDATACORE_HTTP_PORT=43123\n")
+        self.requests = root / "runtime-requests.jsonl"
+        runtime = root / "runtime.cjs"
+        runtime.write_text("""
+const fs = require("node:fs");
+globalThis.fetch = async (url, { method, headers, body }) => {
+  fs.appendFileSync(process.env.CONNECT_TEST_REQUESTS, JSON.stringify({ url, method, headers, body }) + "\\n");
+  const msg = JSON.parse(body);
+  if (!Object.hasOwn(msg, "id")) return new Response(null, { status: 202 });
+  if (msg.method === "explode") return new Response("boom", { status: 500 });
+  return Response.json({ jsonrpc: "2.0", id: msg.id, result: { echo: msg.method } });
+};
+""")
+        bun = self.bin / "bun"
+        bun.write_text(f'#!/bin/sh\nexec {shlex.quote(NODE)} --require {shlex.quote(str(runtime))} "$@"\n')
+        bun.chmod(0o755)
         self.dcbin = root / "installed" / "bin" / "datacore"
         self.dcbin.parent.mkdir(parents=True)
         self.launcher = self.dcbin.parent / "muse-front-door"
@@ -83,6 +74,7 @@ else:
             "DATACORE_INSTALL_ROOT": str(self.root),
             "DATACORE_BIN_PATH": str(self.dcbin),
             "CONNECT_TEST_LOG": str(self.log),
+            "CONNECT_TEST_REQUESTS": str(self.requests),
         }
         return subprocess.run(["sh", str(SCRIPT), *args], input=stdin, capture_output=True, text=True, env=env, timeout=30)
 
@@ -95,19 +87,9 @@ else:
 
 @unittest.skipUnless(NODE, "node is required to stand in for bun")
 class ConnectTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.server = ThreadingHTTPServer(("127.0.0.1", 0), Runtime)
-        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.server.shutdown()
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.f = Fixture(Path(self.tmp.name), self.server.server_address[1])
-        Runtime.seen = []
+        self.f = Fixture(Path(self.tmp.name))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -255,8 +237,11 @@ class ConnectTest(unittest.TestCase):
         ]) + "\n"
         r = self.f.run("serve", "muse", stdin=lines)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(len(Runtime.seen), 3)
-        for req in Runtime.seen:
+        requests = [json.loads(line) for line in self.f.requests.read_text().splitlines()]
+        self.assertEqual(len(requests), 3)
+        for req in requests:
+            self.assertEqual(req["url"], "http://127.0.0.1:43123/mcp")
+            self.assertEqual(req["method"], "POST")
             self.assertEqual(req["headers"].get("Authorization"), "Bearer fixture-secret-muse-front-door")
             self.assertEqual(req["headers"].get("X-Datacore-MCP-Tool-Bundle"), "front_door")
         out = [json.loads(l) for l in r.stdout.splitlines()]
