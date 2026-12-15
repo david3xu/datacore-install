@@ -29,29 +29,56 @@ curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/i
 
 ## Upgrade from 0.1.95
 
-1. Run `datacore backup` and confirm it succeeds. The 0.1.95 archive omits
-   Coordinator configuration. Save a private copy of
-   `$DATACORE_HOME/coordinator/` separately, including `executors.json` and
-   `dispatch-filter.json`. Also save the bundle's `generated/coordinator.env`.
-2. On macOS, run `./stop-host-worker-bridge.sh` from the 0.1.95 bundle. Confirm
-   the bridge listener is down before running `datacore update`.
-3. Run `datacore update` once the public installer points to `v0.1.96`.
-4. Enter the active 0.1.96 bundle with
-   `cd -P "${DATACORE_INSTALL_ROOT:-$HOME/.datacore}/current"`. Run
+1. Set `install_root` to the absolute path of the install you are updating
+   (`$HOME/.datacore` for the default install). Run
+   `DATACORE_INSTALL_ROOT="$install_root" datacore backup` and confirm it
+   succeeds. The 0.1.95 archive omits Coordinator configuration. While
+   `current` still points to 0.1.95, print only the data directory setting
+   from the bundle's `.env` with
+   `grep '^DATACORE_HOME=' "$install_root/current/.env"`. Save a private copy
+   of `coordinator/` under the directory shown, including `executors.json`
+   and `dispatch-filter.json`. Also save the bundle's `generated/coordinator.env`.
+2. On macOS, enter the 0.1.95 bundle with `cd -P "$install_root/current"`.
+   Run `./stop-host-worker-bridge.sh` and confirm the bridge listener has
+   stopped before updating.
+3. Once the public installer points to `v0.1.96`, run
+   `DATACORE_INSTALL_ROOT="$install_root" datacore update`.
+4. After 0.1.96 is running, enter `current` under the same root you updated
+   with `cd -P "$install_root/current"`. Run
    `./datacore dispatch status` to see `held (<reason>)`. When ready to resume
    dispatch for a project, run `./datacore dispatch release --only-project <id>`
    there.
 
-If the update fails after changing the stack, it automatically rolls back to
-the previous bundle. Dispatch stays held, with saved scope and VM-only
+If the startup step fails during the update, the installer automatically rolls
+back to 0.1.95. Dispatch stays held, with saved scope and VM-only
 exclusions preserved. On macOS, the 0.1.95 bridge stays stopped. If you return
 to 0.1.95 and need the bridge, run `./start-host-worker-bridge.sh` from that
 bundle.
+
+A Claude Desktop registration error can make `datacore update` exit after
+it has promoted 0.1.96. If it reports that error, 0.1.96 is installed and
+running, and dispatch is still held.
+Fix the reported error and [retry Claude Desktop registration](#retry-claude-desktop-registration).
 
 In 0.1.96, durable receipts record when each worker run launches and ends
 (R-2, #95), and Runtime authorizes each worker launch once (B-2c, #98).
 Verdicts can include reported check results (R-3a, #99). See the
 [v0.1.96 release notes](RELEASES/v0.1.96.md) for the full list of changes.
+
+### Retry Claude Desktop registration
+
+After fixing the reported error, run the bundle's config writer and the
+installer's merge command against the same install root.
+
+```sh
+cd -P "$install_root/current" &&
+  PATH="$install_root/bin:$PATH" ./write-claude-desktop-config.sh &&
+  python3 "$install_root/bin/lib/install-desktop-entry.py" \
+    "$HOME/Library/Application Support/Claude/claude_desktop_config.json" \
+    generated/claude-desktop.mcp.json
+```
+
+Restart Claude Desktop after the merge succeeds.
 
 ## What you need first
 
@@ -356,7 +383,7 @@ act on the right stack.
 | `datacore worker add <name>` | enable a worker CLI, family, or one exact model |
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
-| `datacore update` | fetch the latest release and upgrade in place, with automatic rollback if the update fails after changing the stack |
+| `datacore update` | fetch the latest release and upgrade in place, with automatic rollback on startup failure |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 
 ## Giving Datacore model access
