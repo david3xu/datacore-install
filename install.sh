@@ -210,36 +210,58 @@ fetch() {
   fi
 }
 
-# Check here as well as in the Colima helper. The installed CLI can predate
-# duplicate-key checks and must stay in place until the installer checks the env.
-require_unique_bundle_env() (
+# Keep in sync with lib/colima.sh. The standalone installer must check before
+# staging any helper or invoking a bundle, including when upgrading an old CLI.
+require_consistent_bundle_env() (
   _env=$1
   [ -f "$_env" ] || exit 0
-  _duplicate=$(LC_ALL=C awk '
+  _issue=$(LC_ALL=C awk '
     match($0, /^[[:blank:]]*(export[[:blank:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*=/) {
+      value = substr($0, RLENGTH + 1)
       key = substr($0, 1, RLENGTH - 1)
       sub(/^[[:blank:]]*(export[[:blank:]]+)?/, "", key)
       sub(/[[:blank:]]+$/, "", key)
       if (key in first_line) {
-        printf "%s on lines %d and %d\n", key, first_line[key], NR
+        duplicate = key " on lines " first_line[key] " and " NR
         exit
       }
       first_line[key] = NR
+      if (key !~ /^(COMPOSE_PROJECT_NAME|DATACORE_LOCAL_COMPOSE_PROJECT|DATACORE_COMPOSE_PROJECT)$/) next
+      sub(/^[[:blank:]]+/, "", value)
+      if (match(value, /^("([^"\\]|\\.)*"|\047[^\047]*\047)/) &&
+          substr(value, RLENGTH + 1) ~ /^([[:blank:]]+#.*|[[:space:]]*)$/) {
+        value = substr(value, 2, RLENGTH - 2)
+      } else {
+        sub(/[[:blank:]]+#.*/, "", value)
+        sub(/[[:space:]]+$/, "", value)
+      }
+      # A prefix keeps awk from comparing numeric project names as numbers.
+      value = "project:" value
+      if (keys == "") first_project = value
+      if (first_project != value) conflict = 1
+      keys = keys (keys == "" ? "" : ", ") key " on line " NR
     }
-  ' < "$_env") || die "Could not inspect ${2:-$_env}."
-  [ -z "$_duplicate" ] ||
-    die "[bundle_env_duplicate_key] ${2:-$_env} assigns $_duplicate." \
+    END {
+      if (duplicate != "") print "duplicate:" duplicate
+      else if (conflict) print "conflict:" keys
+    }
+  ' < "$_env" 2>/dev/null) || die "Could not inspect ${2:-$_env}."
+  case "$_issue" in
+    duplicate:*) die "[bundle_env_duplicate_key] ${2:-$_env} assigns ${_issue#duplicate:}." \
       "Keep exactly one assignment for each key. Keep the Compose project name the running stack uses." \
-      "Find the name with 'docker compose ls' on Colima or the container's 'com.docker.compose.project' label."
+      "Find the name with 'docker compose ls' on Colima or the container's 'com.docker.compose.project' label." ;;
+    conflict:*) die "[bundle_env_project_conflict] ${2:-$_env} has conflicting project assignments: ${_issue#conflict:}." \
+      "Make the assignments agree with the Compose project name the running stack uses." ;;
+  esac
 )
 
-require_unique_pending_bundle_envs() (
+require_consistent_pending_bundle_envs() (
   [ -f "$UPDATE_STATE" ] && [ ! -L "$UPDATE_STATE" ] || exit 0
   # The recovery helper may need replacing. Check both recorded bundles before
   # publishing its replacement or letting it act on the interrupted update.
   if { IFS= read -r _phase && IFS= read -r _previous && IFS= read -r _candidate; } < "$UPDATE_STATE"; then
     for _bundle in "$_previous" "$_candidate"; do
-      case "$_bundle" in /*) require_unique_bundle_env "$_bundle/.env" ;; esac
+      case "$_bundle" in /*) require_consistent_bundle_env "$_bundle/.env" ;; esac
     done
   fi
 )
@@ -300,7 +322,7 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
   if printf '%s\n' "$_members" | grep -Fxq "$_name/.env"; then
     _archive_env="$TMP/bundle.env"
     tar -xOzf "$TMP/$archive" "$_name/.env" > "$_archive_env" || die "Could not inspect the bundle archive's .env."
-    require_unique_bundle_env "$_archive_env" "$BUNDLE_DIR/.env"
+    require_consistent_bundle_env "$_archive_env" "$BUNDLE_DIR/.env"
     rm -f "$_archive_env"
   fi
 }
@@ -1613,7 +1635,7 @@ install_command() {
   done
   chmod +x "$CLI_STAGE/datacore"
   if [ "${PLATFORM_OS:-}" = macos ]; then
-    ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_trace >/dev/null 2>&1 &&
+    ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_probe_targets >/dev/null 2>&1 &&
       { [ "${INSTALLER_CONFIRMED_NO_DESKTOP_STACK:-0}" = 0 ] || command -v desktop_api_unreachable >/dev/null 2>&1; } ) ||
       die "[update_recovery_unavailable] This release must ship the current Colima helper."
   fi
@@ -1798,13 +1820,13 @@ main() {
   _mac_bun_ready=0
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
-    require_unique_bundle_env "$INSTALL_ROOT/current/.env"
-    require_unique_pending_bundle_envs
+    require_consistent_bundle_env "$INSTALL_ROOT/current/.env"
+    require_consistent_pending_bundle_envs
     # A pending transaction may have been created by a helper without the
     # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
     if [ "${PLATFORM_OS:-}" = macos ] && ! (
       [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
-        command -v docker_desktop_trace >/dev/null 2>&1 &&
+        command -v docker_desktop_probe_targets >/dev/null 2>&1 &&
         { [ "$INSTALLER_CONFIRMED_NO_DESKTOP_STACK" = 0 ] || command -v desktop_api_unreachable >/dev/null 2>&1; } &&
         [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
         command -v require_update_launch_runtime >/dev/null 2>&1
@@ -1830,7 +1852,7 @@ main() {
     check_recovery_pending
   fi
   resolve_previous_bundle
-  if [ -n "$PREVIOUS_DIR" ]; then require_unique_bundle_env "$PREVIOUS_DIR/.env"; fi
+  if [ -n "$PREVIOUS_DIR" ]; then require_consistent_bundle_env "$PREVIOUS_DIR/.env"; fi
   require_fix_forward_version
   if [ -z "$PREVIOUS_DIR" ]; then
     backup_before_update
@@ -1840,7 +1862,7 @@ main() {
     fi
   fi
   step "Staging";                    stage_bundle
-  require_unique_bundle_env "$BUNDLE_DIR/.env"
+  require_consistent_bundle_env "$BUNDLE_DIR/.env"
   step "Licence";                    accept_eula
   if [ -z "$_requested_bundle" ]; then
     step "Installing the command";   install_command

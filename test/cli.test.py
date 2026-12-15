@@ -253,6 +253,22 @@ touch "$HOME/colima-socket-ready"
         self.assertFalse((self.home / "colima-invoked").exists())
         self.assertFalse(self.start_marker.exists())
 
+    def test_manual_start_refuses_conflicting_project_aliases(self):
+        (self.current / ".env").write_text(
+            "DATACORE_LOCAL_COMPOSE_PROJECT=fixture-private-first\n"
+            "export COMPOSE_PROJECT_NAME=fixture-private-second\n"
+        )
+        for platform in ("Darwin", "Linux"):
+            with self.subTest(platform=platform):
+                result = self.run_cli("start", TEST_OS=platform)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("[bundle_env_project_conflict]", result.stderr)
+                self.assertIn("DATACORE_LOCAL_COMPOSE_PROJECT on line 1", result.stderr)
+                self.assertIn("COMPOSE_PROJECT_NAME on line 2", result.stderr)
+                self.assertNotIn("fixture-private-", result.stdout + result.stderr)
+                self.assertFalse((self.home / "colima-invoked").exists())
+                self.assertFalse(self.start_marker.exists())
+
     def test_missing_socket_or_regular_file_is_unavailable_without_a_docker_probe(self):
         for socket_present in (False, True):
             with self.subTest(regular_file=socket_present):

@@ -139,6 +139,7 @@ If `[bundle_docker_target_override]` appears, remove the named assignment from t
 the stack's identity. If `[bundle_env_unparseable]` appears, fix the reported line. Use LF line
 endings, one uppercase `KEY=value` assignment per line and an optional `export ` prefix.
 If `[bundle_env_duplicate_key]` appears, keep exactly one assignment for the reported key.
+If `[bundle_env_project_conflict]` appears, make the reported project assignments agree.
 Keep the Compose project name used by the running stack. Find it with `docker compose ls`
 on Colima or in the container's `com.docker.compose.project` label.
 
@@ -150,8 +151,8 @@ on Colima or in the container's `com.docker.compose.project` label.
    volume deletion disabled and disable any old startup job that could recreate the Desktop
    stack. Do this even if Docker Desktop is currently shut down, before starting with Colima.
 2. Leave Docker Desktop reachable and run the updated installer against the same install
-   root. The installer keeps the existing Datacore data directory and checks the Desktop API
-   for all containers, including stopped ones, before it starts Colima.
+   root. The installer keeps the existing Datacore data directory and checks every recognized
+   Desktop socket for containers, including stopped ones, before it starts Colima.
 3. Quit Docker Desktop after the installer records clearance.
 
 `[docker_desktop_stack_running]` means Docker Desktop still has Datacore containers, which can
@@ -161,9 +162,20 @@ containers, and remove any it finds. A successful check with zero Datacore conta
 records clearance in `<install-root>/.docker-desktop-cleared`. Remove the marker before
 recreating any Datacore containers in Docker Desktop.
 
-If Docker Desktop is unreachable and you have confirmed it has no Datacore containers,
-run `datacore update --confirm-no-docker-desktop-stack` to record clearance and continue.
-A reachable Docker Desktop must return a container list with no Datacore containers.
+If Docker Desktop or any of its sockets are unreachable and you have confirmed that Desktop has
+no Datacore containers, pass `--confirm-no-docker-desktop-stack` to record clearance and continue.
+Every reachable socket must return a container list with zero Datacore containers.
+
+For the first update from 0.1.96, pass the flag directly to the updated installer. The 0.1.96 CLI
+rejects the flag. Once the updated installer is published, run this command with the same
+`DATACORE_INSTALL_ROOT` you used for the existing install if you set a custom root.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/main/install.sh -o install.sh &&
+sh install.sh --confirm-no-docker-desktop-stack
+```
+
+With the updated CLI installed, use `datacore update --confirm-no-docker-desktop-stack`.
 
 You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
 scripts run on bun; if your machine has none, the installer puts a private copy in

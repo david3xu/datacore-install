@@ -21,6 +21,7 @@ USER_SOCKET = ".docker/run/docker.sock"
 SYSTEM_SOCKET = "var/run/docker.sock"
 COLIMA_SOCKET = ".colima/default/docker.sock"
 CONTAINER = "Library/Containers/com.docker.docker"
+CONTAINER_SOCKET = CONTAINER + "/Data/docker.sock"
 MARKER = "install/.docker-desktop-cleared"
 CONTAINERS_URL = "http://localhost/containers/json?all=1"
 
@@ -39,7 +40,7 @@ class DesktopClearanceTests(unittest.TestCase):
         (home / "response").write_text("[]\n200")
         return home
 
-    def verify(self, home: Path, *, fallback: bool = False,
+    def verify(self, home: Path, *, fallback: bool = False, confirm: bool = False,
                config: str | Path | None = None, context_error: str = "",
                resolved_link: tuple[Path, Path] | None = None) -> subprocess.CompletedProcess[str]:
         env = {
@@ -48,6 +49,7 @@ class DesktopClearanceTests(unittest.TestCase):
             "TEST_HELPER": str(self.helper),
             "TEST_FS": str(FS_FIXTURE),
             "TEST_DESKTOP_CONTEXT_ERROR": context_error,
+            "INSTALLER_CONFIRMED_NO_DESKTOP_STACK": str(int(confirm)),
         }
         if config is not None:
             env["DOCKER_CONFIG"] = str(config)
@@ -64,7 +66,8 @@ class DesktopClearanceTests(unittest.TestCase):
               shift 9
               test "$1" = --unix-socket
               printf '%s\n' "$2" "$3" >> "$HOME/probes"
-              cat "$HOME/response"
+              if [ -f "$2.status" ]; then return "$(cat "$2.status")"; fi
+              if [ -f "$2.response" ]; then cat "$2.response"; else cat "$HOME/response"; fi
             }
             . "$TEST_HELPER"
             if [ -n "${TEST_LINK:-}" ]; then test "$(desktop_realpath "$TEST_LINK")" = "$TEST_TARGET"; fi
@@ -90,8 +93,59 @@ class DesktopClearanceTests(unittest.TestCase):
         self.assertTrue(stat.S_ISREG(marker.lstat().st_mode))
         self.assertEqual(marker.stat().st_size, 0)
         self.assertEqual(list(marker.parent.glob(marker.name + ".*")), [])
+        self.assert_probes(home, *targets)
+
+    def assert_probes(self, home: Path, *targets: Path) -> None:
         self.assertEqual((home / "probes").read_text().splitlines(),
                          [value for target in targets for value in (str(target.resolve()), CONTAINERS_URL)])
+
+    def test_clearance_checks_all_sockets_before_applying_confirmation(self) -> None:
+        cases = (
+            ("offline", "active", False, False),
+            ("offline", "active", True, False),
+            ("active", "empty", True, False),
+            ("offline", "offline", False, False),
+            ("offline", "offline", True, True),
+            ("empty", "empty", False, True),
+            ("empty", "offline", False, False),
+            ("empty", "offline", True, True),
+        )
+        for index, (first, second, confirm, cleared) in enumerate(cases):
+            with self.subTest(first=first, second=second, confirm=confirm):
+                home = self.case_home(f"multiple {index}")
+                targets = (home / USER_SOCKET, home / CONTAINER_SOCKET)
+                for target, reply in zip(targets, (first, second)):
+                    self.make_socket(target)
+                    if reply == "offline":
+                        target.with_suffix(".sock.status").write_text("7\n")
+                    elif reply == "active":
+                        target.with_suffix(".sock.response").write_text(
+                            '[{"Id":"stopped","Image":"datacore-local-runtime"}]\n200')
+                self.link(home / SYSTEM_SOCKET, "../../" + USER_SOCKET)
+                result = self.verify(home, confirm=confirm)
+                if cleared:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assert_clearance(home, *targets)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    error = "docker_desktop_stack_running" if "active" in (first, second) else "docker_desktop_unverified"
+                    self.assertIn(f"[{error}]", result.stderr)
+                    self.assertFalse(os.path.lexists(home / MARKER))
+                    self.assert_probes(home, *targets)
+
+    def test_desktop_context_socket_is_probed_with_the_default_paths(self) -> None:
+        home = self.case_home("context socket")
+        default_socket = home / USER_SOCKET
+        context_path = CONTAINER + "/Data/alternate.sock"
+        context_socket = home / context_path
+        for target in (default_socket, context_socket):
+            self.make_socket(target)
+        self.context(home / ".docker", "desktop", json.dumps({"Name": "desktop-linux", "Endpoints": {
+            "docker": {"Host": f"unix://{context_socket}"},
+        }}))
+        result = self.verify(home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_clearance(home, default_socket, context_socket)
 
     def test_readme_socket_rules_follow_the_final_target(self) -> None:
         # The README names three probe paths but classifies the actual socket at the end of the chain.
@@ -179,9 +233,10 @@ class DesktopClearanceTests(unittest.TestCase):
         bundle = home / "install/current"
         (bundle / "data/postgres").mkdir(parents=True)
         (bundle / "data-link").symlink_to("data")
-        (bundle / ".env").write_text('COMPOSE_PROJECT_NAME=installed\nDATACORE_COMPOSE_PROJECT=legacy\nDATACORE_HOME="data-link"\n')
+        config = bundle / ".env"
+        config.write_text('DATACORE_LOCAL_COMPOSE_PROJECT=installed\nDATACORE_HOME="data-link"\n')
         conflicts = (
-            *({"Labels": {"com.docker.compose.project": project}} for project in ("installed", "datacore-local", "legacy")),
+            *({"Labels": {"com.docker.compose.project": project}} for project in ("installed", "datacore-local")),
             {"Image": "example.com/project/datacore-local-runtime:fixture"},
             {"Image": "example.com/project/datacore-local-coordinator@sha256:fixture"},
             {"Image": "datacore-local-gateway"},
@@ -194,6 +249,13 @@ class DesktopClearanceTests(unittest.TestCase):
                 result = self.verify(home)
                 self.assertIn("[docker_desktop_unverified]", result.stderr)
                 self.assertFalse(os.path.lexists(home / MARKER))
+
+        config.write_text('DATACORE_COMPOSE_PROJECT=legacy\nDATACORE_HOME="data-link"\n')
+        (home / "response").write_text(
+            '[{"Id":"stopped","Image":"other","Labels":{"com.docker.compose.project":"legacy"}}]\n200')
+        self.assertIn("[docker_desktop_stack_running]", self.verify(home).stderr)
+        self.assertFalse(os.path.lexists(home / MARKER))
+        config.write_text('COMPOSE_PROJECT_NAME=installed\nDATACORE_HOME="data-link"\n')
         for response in ("[]\n204", "[]\n500", "{}\n200", "[{}]\n200", "malformed\n200"):
             with self.subTest(response=response):
                 (home / "response").write_text(response)

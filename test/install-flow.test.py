@@ -1208,13 +1208,44 @@ class InstallFlowTests(unittest.TestCase):
                     self.assertEqual((root / "current").resolve(), previous.resolve())
             config.write_text(original)
 
+    def test_stage_only_update_refuses_conflicting_project_aliases(self):
+        fixture = self.prepare_upgrade()
+        root, previous, target, _, _ = fixture
+        cli = root / "bin/datacore"
+        cli.parent.mkdir()
+        cli.write_text("previous wrapper\n")
+        project_keys = ("DATACORE_LOCAL_COMPOSE_PROJECT", "COMPOSE_PROJECT_NAME", "DATACORE_COMPOSE_PROJECT")
+        setup = "export TEST_PLATFORM=macos DATACORE_SKIP_START=1"
+        for bundle in (previous, target):
+            config = bundle / ".env"
+            original = config.read_text()
+            for changed_key in project_keys:
+                with self.subTest(bundle=bundle.name, key=changed_key):
+                    config.write_text(original + "\n".join(
+                        f'export {key}="fixture-private-{int(key == changed_key)}" # saved project'
+                        for key in project_keys
+                    ) + "\n")
+                    result = self.run_transactional_startup(fixture, MISSING_CLI, setup)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("[bundle_env_project_conflict]", result.stderr)
+                    for line, key in enumerate(project_keys, 3):
+                        self.assertIn(f"{key} on line {line}", result.stderr)
+                    self.assertNotIn("fixture-private-", result.stdout + result.stderr)
+                    self.assertFalse((self.home / "calls").exists())
+                    self.assertFalse((self.home / "cli-staging").exists())
+                    self.assertEqual(cli.read_text(), "previous wrapper\n")
+                    self.assertEqual(list((root / "versions").iterdir()), [previous])
+            config.write_text(original)
+
     def test_macos_update_carries_saved_project_to_each_filtered_compose_child(self):
         for mode in ("plugin", "standalone", "fallback"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.tmp.name) as directory:
                 self.home = Path(directory)
                 fixture = self.prepare_upgrade()
                 root, previous, target, _, _ = fixture
-                assignment = 'export COMPOSE_PROJECT_NAME="fixture-custom" # existing project\n'
+                assignment = ('DATACORE_LOCAL_COMPOSE_PROJECT=fixture-custom\n'
+                              "DATACORE_COMPOSE_PROJECT='fixture-custom'\n"
+                              'export COMPOSE_PROJECT_NAME="fixture-custom" # existing project\n')
                 for bundle in (previous, target):
                     with (bundle / ".env").open("a") as config:
                         config.write(assignment)
@@ -1260,16 +1291,19 @@ class InstallFlowTests(unittest.TestCase):
         helper.write_text('require_update_state_v2() { touch "$HOME/legacy-recovery-invoked"; }\n')
         candidate_env = Path(state.decode().splitlines()[2]) / ".env"
         original = candidate_env.read_text()
-        candidate_env.write_text(original + "COMPOSE_PROJECT_NAME=fixture-private\nCOMPOSE_PROJECT_NAME=fixture-private\n")
         staging = self.home / "cli-staging"
         staging.unlink()
-        duplicate = self.run_transactional_startup(fixture, MISSING_CLI, macos, via_cli=True)
-        self.assertEqual(duplicate.returncode, 1, duplicate.stderr)
-        self.assertIn("[bundle_env_duplicate_key]", duplicate.stderr)
-        self.assertNotIn("fixture-private", duplicate.stdout + duplicate.stderr)
-        self.assertFalse(staging.exists())
-        self.assertEqual((self.home / "calls").read_text(), calls)
-        self.assertEqual(marker.read_bytes(), state)
+        for key, error in (("COMPOSE_PROJECT_NAME", "bundle_env_duplicate_key"),
+                           ("DATACORE_COMPOSE_PROJECT", "bundle_env_project_conflict")):
+            with self.subTest(error=error):
+                candidate_env.write_text(original + f"COMPOSE_PROJECT_NAME=fixture-private\n{key}=other-private\n")
+                rejected = self.run_transactional_startup(fixture, MISSING_CLI, macos, via_cli=True)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn(f"[{error}]", rejected.stderr)
+                self.assertNotIn("fixture-private", rejected.stdout + rejected.stderr)
+                self.assertFalse(staging.exists())
+                self.assertEqual((self.home / "calls").read_text(), calls)
+                self.assertEqual(marker.read_bytes(), state)
         candidate_env.write_text(original)
 
         with (previous / ".env").open("a") as config:

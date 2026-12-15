@@ -126,6 +126,13 @@ activate_update_runtime() {
 
 require_update_state_v2() {
   read_update_state || invalid_update_state
+  if [ "$PLATFORM_OS" = linux ] && [ -f "$COLIMA_LIB" ]; then
+    . "$COLIMA_LIB"
+    if command -v require_consistent_bundle_env >/dev/null 2>&1; then
+      require_consistent_bundle_env "$PREVIOUS_DIR/.env"
+      require_consistent_bundle_env "$BUNDLE_DIR/.env"
+    fi
+  fi
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
   activate_update_runtime
 }

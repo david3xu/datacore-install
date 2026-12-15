@@ -81,6 +81,13 @@ with_install_lock() (
     trap 'exit 143' TERM
   fi
   case "$_operation" in recover|stop) ;; *) require_no_recovery ;; esac
+  _config_lib="$_SELF_DIR/lib/colima.sh"
+  if [ -f "$_config_lib" ]; then
+    . "$_config_lib"
+    if command -v require_consistent_bundle_env >/dev/null 2>&1; then
+      require_consistent_bundle_env "$C/.env"
+    fi
+  fi
   ( "$@" )
 )
 
