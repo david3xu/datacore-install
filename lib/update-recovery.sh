@@ -10,6 +10,15 @@ update_env_value() {
   printf '%s\n' "$_value"
 }
 
+update_bundle_data_home() {
+  _configured_home=$(update_env_value "$1/.env" DATACORE_HOME) || return 1
+  case "$_configured_home" in
+    /*) printf '%s\n' "$_configured_home" ;;
+    ''|change-me-*) return 1 ;;
+    *) printf '%s/%s\n' "$1" "$_configured_home" ;;
+  esac
+}
+
 sync_recovery_path() {
   DATACORE_SYNC_PATH="$1" DATACORE_SYNC_RECURSIVE="${2:-}" bun -e '
     const fs = require("node:fs");
@@ -110,36 +119,74 @@ update_failed_after_start() {
   if ! hold_update_stack; then
     _message="The candidate may have migrated the database. Recovery is pending. $_hold_error"
   fi
+  _restore_advice="Restoring this backup requires a newer installer or bundle with a compatible restore helper."
+  if restore_destination_matches && supports_installer_restore; then
+    _restore_advice="Go back using the backup with: datacore recover --restore-backup"
+  fi
   die "[update_failed_after_start] $_message" \
+    "Your data and the pre-update backup archive are kept." \
     "Pre-update backup: $PRE_UPDATE_BACKUP" \
     "Retry the update with: datacore update" \
-    "Go back using the backup with: datacore recover --restore-backup" \
+    "$_restore_advice" \
     "Full output: $RECOVERY_LOG"
+}
+
+restore_destination_matches() {
+  _restore_home=$(update_bundle_data_home "$PREVIOUS_DIR" 2>/dev/null) &&
+    [ "$(cd -P "$_restore_home" 2>/dev/null && pwd -P)" = "$DATA_HOME" ]
+}
+
+require_restore_destination() {
+  restore_destination_matches ||
+    recovery_failed update_restore_destination_mismatch \
+      "The previous bundle's data directory changed or cannot be resolved. Set DATACORE_HOME in $PREVIOUS_DIR/.env or repair its symlink so it resolves to the recorded directory: $DATA_HOME."
+}
+
+supports_installer_restore() (
+  cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --supports-installer-restore-v2
+) >> "$RECOVERY_LOG" 2>&1
+
+restore_pending() {
+  die "[update_restore_pending] A restore was interrupted or could have changed live data." \
+    "Keep the recovery marker and the pre-update archive: $PRE_UPDATE_BACKUP" \
+    "To finish restoring that archive, run: datacore recover --restore-backup"
 }
 
 restore_previous_backup() {
   RECOVERY_OPTION=--restore-backup
   hold_update_stack ||
     recovery_failed rollback_stop_failed "$_hold_error"
+  require_restore_destination
   [ -n "$BACKUP_DIGEST" ] && [ -f "$PRE_UPDATE_BACKUP" ] &&
     [ "$(sha256_of "$PRE_UPDATE_BACKUP")" = "$BACKUP_DIGEST" ] ||
     recovery_failed rollback_restore_failed "The recorded pre-update archive is missing or failed checksum verification."
   # This is a bundle capability check. Legacy restore helpers can delete data
   # before extraction, overwrite dispatch state or extract PGDATA as the host user.
-  if ! (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --supports-installer-restore) >> "$RECOVERY_LOG" 2>&1; then
+  if ! supports_installer_restore; then
     die "[update_restore_unsupported] The previous bundle has no compatible recovery restore." \
       "Keep the pre-update backup: $PRE_UPDATE_BACKUP" \
-      "Retry with datacore update or obtain a compatible restore helper for the previous bundle." \
+      "Restoring this backup requires a newer installer or bundle with a compatible restore helper." \
       "Full output: $RECOVERY_LOG"
   fi
   write_update_phase restoring ||
     recovery_failed rollback_state_failed "Could not record the requested restore."
-  if ! (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh "$PRE_UPDATE_BACKUP") >> "$RECOVERY_LOG" 2>&1; then
+  if (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --installer-restore "$PRE_UPDATE_BACKUP" "$DATA_HOME") >> "$RECOVERY_LOG" 2>&1; then
+    write_update_phase previous-restored ||
+      recovery_failed rollback_state_failed "Could not record the completed restore."
+  else
+    _restore_status=$?
+    # A failed retry cannot rule out changes from an earlier interrupted attempt.
+    if [ "$_restore_status" -eq 75 ] && [ "$UPDATE_PHASE" = candidate-launching ]; then
+      write_update_phase candidate-launching ||
+        recovery_failed rollback_state_failed "Could not return the update to its recovery hold."
+      die "[rollback_restore_failed] The restore failed before changing data. The update is back on hold." \
+        "Pre-update backup: $PRE_UPDATE_BACKUP" \
+        "Full output: $RECOVERY_LOG" \
+        "Retry with: datacore update or datacore recover --restore-backup"
+    fi
     stop_recovery_stack "$PREVIOUS_DIR" || warn "Could not stop the previous stack."
-    recovery_failed rollback_restore_failed "The previous bundle could not restore the archive."
+    recovery_failed rollback_restore_failed "The restore did not complete and live data may have changed."
   fi
-  write_update_phase previous-restored ||
-    recovery_failed rollback_state_failed "Could not record the completed restore."
 }
 
 start_previous_version() {
@@ -172,6 +219,12 @@ start_previous_version() {
   finish_update_recovery
 }
 
+start_restored_version() {
+  require_restore_destination
+  start_previous_version
+  ok "The previous version passed readiness after restoring $PRE_UPDATE_BACKUP."
+}
+
 resume_update() {
   require_update_state
   case "$UPDATE_PHASE" in
@@ -199,16 +252,14 @@ resume_update() {
     candidate-launching|restoring)
       if [ "${RECOVERY_OPTION:-}" != --restore-backup ]; then
         if [ "$UPDATE_PHASE" = candidate-launching ]; then update_failed_after_start; fi
-        die "[update_restore_pending] Finish the selected restore with: datacore recover --restore-backup"
+        restore_pending
       fi
       restore_previous_backup
       # Fall through to previous-restored on the next recover if startup fails.
-      start_previous_version
-      ok "The previous version passed readiness after restoring $PRE_UPDATE_BACKUP."
+      start_restored_version
       ;;
     previous-restored)
-      start_previous_version
-      ok "The previous version passed readiness after restoring $PRE_UPDATE_BACKUP."
+      start_restored_version
       ;;
   esac
 }
@@ -291,6 +342,13 @@ recover_main() {
     return
   fi
   . "$BIN_DIR/lib/update-startup.sh"
+  if command -v ensure_container_runtime >/dev/null 2>&1; then
+    ensure_container_runtime
+  elif ! docker info >/dev/null 2>&1; then
+    # Older installers wrote the readiness functions without the runtime setup.
+    die "[update_runtime_unavailable] Docker is unreachable." \
+      "Start the original runtime (open Docker Desktop, run 'colima start' for the original Colima profile, or run 'sudo systemctl start docker' on Linux), then retry."
+  fi
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   resume_update
 }

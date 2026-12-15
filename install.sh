@@ -122,49 +122,7 @@ detect_platform() {
   ok "$PLATFORM_OS/$PLATFORM_ARCH"
 }
 
-# ---------------------------------------------------------------- 2. container runtime
-
-docker_install_hint() {
-  if [ "$PLATFORM_OS" = macos ]; then
-    printf 'Install one of these, then run this installer again:\n\n  brew install colima docker && colima start\n\nor install Docker Desktop from https://docker.com/products/docker-desktop\n'
-  else
-    printf 'Install Docker Engine, then run this installer again:\n\n  https://docs.docker.com/engine/install/\n'
-  fi
-}
-
-# "macos/arm64" describes this machine. It does not describe where the containers go: on macOS
-report_container_host() {
-  _rch=$(container_host_desc)
-  [ "$_rch" = unknown ] || ok "containers run in $_rch"
-}
-
-ensure_container_runtime() {
-  command -v docker >/dev/null 2>&1 || die "No container runtime found." "$(docker_install_hint)"
-  if docker info >/dev/null 2>&1; then ok "container runtime is running"; report_container_host; return; fi
-
-  # A fresh Docker Engine install leaves the socket root-owned, so the daemon is running and the
-  # user still cannot talk to it. Saying "install Docker" here sends people down the wrong path.
-  case "$(docker info 2>&1 || true)" in
-    *"permission denied"*)
-      die "Docker is running, but your user is not allowed to use it." \
-          "Add yourself to the docker group, then start a new shell and run this installer again:
-
-  sudo usermod -aG docker \"$(id -un)\"
-
-(Docker's own post-install step: https://docs.docker.com/engine/install/linux-postinstall/)" ;;
-  esac
-  if command -v colima >/dev/null 2>&1; then
-    info "colima is installed but not running — starting it (this takes a minute)"
-    colima start >/dev/null 2>&1 || die "colima failed to start." "Run 'colima start' yourself to see why."
-    docker info >/dev/null 2>&1 || die "Docker is still unreachable after starting colima."
-    ok "started colima"
-    report_container_host
-    return
-  fi
-  die "Docker is installed but its daemon is not reachable." "$(docker_install_hint)"
-}
-
-# ---------------------------------------------------------------- 2b. bun
+# ---------------------------------------------------------------- 2. bun
 
 # Linux: take the binary out of the official bun image. Docker is already required, the image
 # carries a glibc build for the host architecture, and this needs no unzip and no package manager.
@@ -389,6 +347,7 @@ prepare_pending_update() {
       UPDATE_ACTIVE=1
       ;;
     restoring)
+      if command -v restore_pending >/dev/null 2>&1; then restore_pending; fi
       die "[update_restore_pending] Finish the selected restore with: datacore recover --restore-backup"
       ;;
     *)
@@ -461,12 +420,8 @@ backup_before_update() {
   fi
   if [ -n "$PREVIOUS_DIR" ]; then
     # The update inherits the prior bundle's data home, including a custom data path.
-    _old_home=$(update_env_value "$PREVIOUS_DIR/.env" DATACORE_HOME)
-    case "$_old_home" in
-      /*) DATA_HOME=$_old_home ;;
-      ''|change-me-*) die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME." ;;
-      *) DATA_HOME="$PREVIOUS_DIR/$_old_home" ;;
-    esac
+    DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
+      die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME."
     _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
     _old_project=${_old_project:-datacore-local}
     if [ -n "${DATACORE_COMPOSE_PROJECT:-}" ] && [ "$COMPOSE_PROJECT" != "$_old_project" ]; then
@@ -505,8 +460,15 @@ backup_before_update() {
   case "$_backup_root/" in "$DATA_HOME/"*) die "[update_backup_failed] Backups must be outside $DATA_HOME." ;; esac
   if ! _data_size=$(du -sk "$DATA_HOME" 2>/dev/null); then
     SNAPSHOT_IMAGE=$(update_env_value "$PREVIOUS_DIR/.env" POSTGRES_IMAGE)
-    [ -n "$SNAPSHOT_IMAGE" ] &&
-      _data_size=$(snapshot_command du -sk "$DATA_HOME") ||
+    [ -n "$SNAPSHOT_IMAGE" ] || die "[update_backup_failed] The previous bundle has no POSTGRES_IMAGE for the backup reader."
+    if ! docker image inspect "$SNAPSHOT_IMAGE" >/dev/null 2>&1; then
+      _postgres_archive="$PREVIOUS_DIR/images/postgres.tar"
+      [ -f "$_postgres_archive" ] && docker load -i "$_postgres_archive" >/dev/null &&
+        docker image inspect "$SNAPSHOT_IMAGE" >/dev/null 2>&1 ||
+        die "[update_backup_image_unavailable] Could not load $SNAPSHOT_IMAGE for the pre-update backup from $_postgres_archive." \
+          "The update stopped before shutting down the previous stack. Restore the bundled image archive or load the image locally, then retry with datacore update."
+    fi
+    _data_size=$(snapshot_command du -sk "$DATA_HOME") ||
       die "[update_backup_failed] Could not measure data at $DATA_HOME."
   fi
   _needed_kib=$(printf '%s\n' "$_data_size" | awk '{printf "%.0f\n", $1 + 1024}')
@@ -986,6 +948,50 @@ container_host_desc() {
   else printf 'unknown'; fi
 }
 
+docker_install_hint() {
+  if [ "$PLATFORM_OS" = macos ]; then
+    printf 'Install one of these, then run this installer again:\n\n  brew install colima docker && colima start\n\nor install Docker Desktop from https://docker.com/products/docker-desktop\n'
+  else
+    printf 'Install Docker Engine, then run this installer again:\n\n  https://docs.docker.com/engine/install/\n'
+  fi
+}
+
+# "macos/arm64" describes this machine. It does not describe where the containers go: on macOS
+report_container_host() {
+  _rch=$(container_host_desc)
+  [ "$_rch" = unknown ] || ok "containers run in $_rch"
+}
+
+ensure_container_runtime() {
+  command -v docker >/dev/null 2>&1 || die "No container runtime found." "$(docker_install_hint)"
+  if docker info >/dev/null 2>&1; then ok "container runtime is running"; report_container_host; return; fi
+
+  # A fresh Docker Engine install leaves the socket root-owned, so the daemon is running and the
+  # user still cannot talk to it. Saying "install Docker" here sends people down the wrong path.
+  case "$(docker info 2>&1 || true)" in
+    *"permission denied"*)
+      die "Docker is running, but your user is not allowed to use it." \
+          "Add yourself to the docker group, then start a new shell and run this installer again:
+
+  sudo usermod -aG docker \"$(id -un)\"
+
+(Docker's own post-install step: https://docs.docker.com/engine/install/linux-postinstall/)" ;;
+  esac
+  if command -v colima >/dev/null 2>&1; then
+    info "colima is installed but not running — starting it (this takes a minute)"
+    colima start >/dev/null 2>&1 || die "colima failed to start." "Run 'colima start' yourself to see why."
+    docker info >/dev/null 2>&1 || die "Docker is still unreachable after starting Colima." \
+      "Start the original runtime (open Docker Desktop or run 'colima start' for the original Colima profile) and select its Docker context, then retry."
+    ok "started colima"
+    report_container_host
+    return
+  fi
+  if [ "$PLATFORM_OS" = macos ]; then
+    die "Docker is installed but its daemon is not reachable." "Open Docker Desktop, then retry."
+  fi
+  die "Docker is installed but its daemon is not reachable." "Run 'sudo systemctl start docker', then retry."
+}
+
 # Who else is listening on this port, in the words of whatever tool the machine has.
 port_owner() {
   if command -v lsof >/dev/null 2>&1; then
@@ -1441,9 +1447,10 @@ install_command() {
   chmod +x "$CLI_STAGE/datacore"
   if [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
     [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
+      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v update_bundle_data_home >/dev/null 2>&1 ) &&
       DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
         grep -qF '[--restore-backup]' ||
-      die "[update_recovery_unavailable] This release must ship the recovery helper and its datacore command before updating existing data."
+      die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
   fi
   for _f in $CLI_FILES; do
     if [ -f "$CLI_STAGE/$_f" ]; then mv -f "$CLI_STAGE/$_f" "$BIN_DIR/$_f"; fi
@@ -1605,15 +1612,17 @@ main() {
   step "Checking your machine";      detect_platform
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
+    step "Preparing the runtime";   ensure_container_runtime
     prepare_pending_update
   fi
   step "Downloading";                download_and_verify
   if [ -z "$INSTALL_LOCK" ]; then
     lock_install
+    step "Preparing the runtime";   ensure_container_runtime
     check_recovery_pending
   fi
   require_fix_forward_version
-  step "Preparing the runtime";     ensure_container_runtime; ensure_bun
+  ensure_bun
   step "Staging";                    stage_bundle
   step "Licence";                    accept_eula
   step "Installing the command";     install_command

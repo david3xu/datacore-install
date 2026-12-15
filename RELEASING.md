@@ -27,9 +27,9 @@ Use this text in the Datacore 0.1.97 release notes.
 > configuration with the old stack stopped, including when updating from 0.1.95. A fresh install
 > with no data skips the snapshot. An early failure lets the previous release run with its
 > existing data. Once the candidate may have started, a failed update stops the stack and prints
-> the backup path. Retry with `datacore update` to keep the existing database, or choose
-> `datacore recover --restore-backup` to go back to the snapshot using a compatible restore helper
-> from the previous release. The restore preserves the destination dispatch state, keeps the
+> the backup path. Retry with `datacore update` to keep the existing database. If the previous
+> bundle has a compatible restore helper, the installer also offers `datacore recover --restore-backup`
+> to go back to the snapshot. The restore preserves the destination dispatch state, keeps the
 > archive, and lifts the start hold once the previous version passes readiness. The command
 > wrapper and macOS login agent block starts while recovery is pending. The installer retains
 > the three most recent pre-update archives.
@@ -40,15 +40,24 @@ Run the Startup callback before promoting the bundle's `current` link and writin
 `.last-good-bundle`. Return an error if either commit step fails. The installer verifies both
 after the bundle returns and then publishes its own `current` link and records the completed phase.
 
-Explicit recovery invokes `restore-datacore-local.sh <archive>` from the previous bundle.
+Explicit recovery invokes `restore-datacore-local.sh --installer-restore <archive> <physical-data-directory>`
+from the previous bundle. The installer supplies the physical path recorded at backup time. The
+helper must verify that this path still resolves to itself and that the bundle's current
+`DATACORE_HOME`, resolved physically, matches it before replacing data. It must use the supplied
+destination for the restore.
+
 The helper must accept the stopped installer snapshot, a gzip tar archive rooted at the data
 directory with no bundle manifest. It must preserve the destination dispatch state, handle
 PostgreSQL ownership inside the container environment, return with services stopped, and retain
-the archive. Advertise this with a side-effect-free `restore-datacore-local.sh --supports-installer-restore`
-probe that exits zero, including before any Docker setup. Stock 0.1.95 and 0.1.96 lack that
-contract. Provide compatible previous-bundle helpers for those versions before advertising
-explicit restore for their users. Test against an installer archive with Coordinator config, a
-destination dispatch hold set after the snapshot, and container-owned PostgreSQL data.
+the archive. Exit `0` on success and `75` only when the attempt failed before changing live data.
+Exit `75` returns a first attempt to the update hold. After an interrupted attempt, recovery
+still requires a completed explicit restore. The helper must support rerunning the same explicit
+restore after an interruption, including after partial replacement.
+
+Advertise this contract with a side-effect-free `restore-datacore-local.sh --supports-installer-restore-v2`
+probe that exits zero, including before any Docker setup. Stock 0.1.95 and 0.1.96 lack this
+contract. Test against an installer archive with Coordinator config, a destination dispatch hold
+set after the snapshot, and container-owned PostgreSQL data.
 
 ### macOS login launcher
 

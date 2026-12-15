@@ -92,20 +92,24 @@ phase to restart the previous version, finish a committed update, or stop an unc
 The installer considers an update committed once readiness passes, the bundle promotes `current`,
 and it records the candidate as the last good version.
 
-If the candidate may have started, `[update_failed_after_start]` names the pre-update archive.
-Datacore stops the candidate and blocks ordinary start commands and the macOS login agent until
-recovery succeeds. You have two choices.
+If the candidate may have started, `[update_failed_after_start]` names the retained pre-update
+archive. The installer stops the candidate, keeps its data, and blocks ordinary start commands
+and the macOS login agent until recovery succeeds.
 
 - `datacore update` retries with the same release or a newer one, using the existing database and
   keeping the original backup.
-- `datacore recover --restore-backup` goes back to the snapshot, replacing changes made since it
-  was taken. This uses the previous bundle's compatible restore command to preserve the current
-  dispatch state and restore PostgreSQL with its container ownership. The installer starts the
-  previous version, checks readiness, and then lifts the recovery hold. The archive is kept.
+- If the previous bundle has a compatible restore helper, `datacore recover --restore-backup`
+  goes back to the snapshot, replacing changes made since it was taken. The helper checks the
+  recorded physical data directory, preserves the current dispatch state, and restores PostgreSQL
+  with its container ownership. The installer starts the previous version, checks readiness,
+  and then lifts the recovery hold. The archive is kept.
 
-Stock 0.1.95 and 0.1.96 bundles need a compatible restore helper before they can be used for explicit
-recovery. The installer reports `[update_restore_unsupported]` if the helper is missing. Keep the
-archive and use `datacore update` to fix forward, or obtain the restore helper for your previous release.
+With stock 0.1.95 and 0.1.96, keep the archive and retry with `datacore update`. Restoring the
+archive requires a newer installer or bundle with a compatible restore helper.
+
+After SIGKILL or power loss, the candidate can continue serving its migrated database until
+`datacore recover` or `datacore update` completes the update or puts it on hold. Writes accepted
+in the meantime are kept unless you explicitly restore the pre-update backup.
 
 Run `datacore recover` again if the macOS login agent needs to be reloaded. If a hard crash left
 `<install-root>/.install-lock` behind, confirm the installer and its helpers have exited, remove the
