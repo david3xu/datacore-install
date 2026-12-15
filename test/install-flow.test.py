@@ -2,6 +2,7 @@
 """Exercise installer and CI failure paths without Docker, network, or launchd."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -353,6 +354,66 @@ start_stack
 """, self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / "calls").read_text().splitlines(), ["callback"])
+
+    def test_desktop_merge_failure_reports_promotion_and_a_working_retry(self):
+        root = self.home / "install"
+        bundle = root / "versions" / "datacore-local-edition-0.1.96"
+        previous = bundle.with_name("datacore-local-edition-0.1.95")
+        previous.mkdir(parents=True)
+        generated = bundle / "generated"
+        generated.mkdir(parents=True)
+        current = root / "current"
+        current.symlink_to(previous, target_is_directory=True)
+
+        (generated / "client-tokens.env").write_text("CLAUDE_CODE_TOKEN=fixture-registration-token\n")
+        entry = {"command": "datacore", "env": {"TOKEN": "fixture-snippet-token"}}
+        (generated / "claude-desktop.mcp.json").write_text(json.dumps({"mcpServers": {"datacore": entry}}))
+        writer = bundle / "write-claude-desktop-config.sh"
+        writer.write_text("#!/bin/sh\nexit 0\n")
+        writer.chmod(0o755)
+
+        config = self.home / "Library/Application Support/Claude/claude_desktop_config.json"
+        config.parent.mkdir(parents=True)
+        setup = self.installer_with_local_bundle() + """
+BIN_DIR="$INSTALL_ROOT/bin"
+BUNDLE_DIR="$INSTALL_ROOT/versions/datacore-local-edition-0.1.96"
+RUNTIME_URL=http://runtime.invalid
+ensure_front_door_identity() { :; }
+mcp_bundle_works() { :; }
+claude() { return 1; }
+mkdir -p "$BIN_DIR/lib"
+cp lib/install-desktop-entry.py "$BIN_DIR/lib/"
+point_current_at "$BUNDLE_DIR"
+register_clients
+"""
+        retry = (
+            'python3 -I ../../bin/lib/install-desktop-entry.py '
+            '"$HOME/Library/Application Support/Claude/claude_desktop_config.json" '
+            "generated/claude-desktop.mcp.json"
+        )
+        for content, diagnostic in (
+            (b'{"mcpServers": "fixture-config-value"}',
+             'claude_desktop_config.json has a non-object "mcpServers"'),
+            (b'{"mcpServers": {"test": {"env": {"TOKEN": "fixture-config-value\xff"}}}}',
+             "could not read claude_desktop_config.json: invalid text encoding"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                config.write_bytes(content)
+                result = shell(setup, self.home)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertIn("Datacore 0.1.96 was promoted.", result.stderr)
+                self.assertIn(retry, result.stderr)
+                self.assertNotIn(diagnostic, result.stdout)
+                self.assertNotIn("fixture-", result.stdout + result.stderr)
+                self.assertEqual(current.resolve(), bundle.resolve())
+                self.assertEqual(config.read_bytes(), content)
+
+        existing = {"other": {"command": "other", "env": {"TOKEN": "fixture-config-value"}}}
+        config.write_text(json.dumps({"mcpServers": existing}))
+        result = shell('cd -P "$HOME/install/current"\n' + retry, self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(config.read_text()), {"mcpServers": {**existing, "datacore": entry}})
 
     def test_mac_detection_reaches_login_helper_without_real_launchctl(self):
         bundle = self.home / "bundle"

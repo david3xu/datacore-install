@@ -16,6 +16,7 @@ Exit codes form a contract with the caller (install.sh):
   2  wrong usage
   3  the config or the snippet could not be read, or the config could not be rewritten
 """
+from contextlib import suppress
 import json
 import os
 import sys
@@ -24,12 +25,25 @@ import tempfile
 MERGED, NOTHING, USAGE, ERROR = 0, 1, 2, 3
 
 
+def diagnostic(exc: Exception) -> str:
+    """Describe the failure without echoing config values, server names, or filenames."""
+    if isinstance(exc, OSError):
+        return exc.strerror or "filesystem error"
+    if isinstance(exc, json.JSONDecodeError):
+        return f"invalid JSON at line {exc.lineno}, column {exc.colno}"
+    if isinstance(exc, UnicodeError):
+        return "invalid text encoding"
+    if isinstance(exc, RecursionError):
+        return "JSON is nested too deeply"
+    return "invalid JSON"
+
+
 def main(config_path: str, snippet_path: str) -> int:
     try:
         with open(snippet_path) as handle:
             snippet = json.load(handle)
-    except (OSError, ValueError) as exc:
-        print(f"could not read {snippet_path}: {exc}", file=sys.stderr)
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"could not read the generated Claude Desktop entry: {diagnostic(exc)}", file=sys.stderr)
         return ERROR
 
     incoming = snippet.get("mcpServers") if isinstance(snippet, dict) else None
@@ -43,16 +57,16 @@ def main(config_path: str, snippet_path: str) -> int:
         try:
             with open(config_path) as handle:
                 config = json.load(handle)
-        except (OSError, ValueError) as exc:
-            print(f"could not read {config_path}: {exc}", file=sys.stderr)
+        except (OSError, ValueError, RecursionError) as exc:
+            print(f"could not read claude_desktop_config.json: {diagnostic(exc)}", file=sys.stderr)
             return ERROR
         if not isinstance(config, dict):
-            print(f"{config_path} is not a JSON object", file=sys.stderr)
+            print("claude_desktop_config.json is not a JSON object", file=sys.stderr)
             return ERROR
 
     servers = config.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
-        print(f'{config_path} has a non-object "mcpServers"', file=sys.stderr)
+        print('claude_desktop_config.json has a non-object "mcpServers"', file=sys.stderr)
         return ERROR
 
     before = set(servers)
@@ -71,10 +85,11 @@ def main(config_path: str, snippet_path: str) -> int:
             os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, config_path)
-    except OSError as exc:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        print(f"could not rewrite {config_path}: {exc}", file=sys.stderr)
+    except (OSError, ValueError, RecursionError) as exc:
+        if tmp_path:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+        print(f"could not rewrite claude_desktop_config.json: {diagnostic(exc)}", file=sys.stderr)
         return ERROR
 
     # Read it back. Reporting a merge that is not in the file is the failure this whole change
@@ -82,17 +97,19 @@ def main(config_path: str, snippet_path: str) -> int:
     try:
         with open(config_path) as handle:
             written = json.load(handle)
-    except (OSError, ValueError) as exc:
-        print(f"wrote {config_path} but could not read it back: {exc}", file=sys.stderr)
+    except (OSError, ValueError, RecursionError) as exc:
+        print(f"wrote claude_desktop_config.json but could not read it back: {diagnostic(exc)}", file=sys.stderr)
         return ERROR
-    final = written.get("mcpServers", {})
+    final = written.get("mcpServers") if isinstance(written, dict) else None
+    if not isinstance(final, dict):
+        print('claude_desktop_config.json has no "mcpServers" object after writing', file=sys.stderr)
+        return ERROR
     for name, entry in incoming.items():
         if final.get(name) != entry:
-            print(f'"{name}" is not present as written in {config_path}', file=sys.stderr)
+            print("the generated entry does not match the saved Claude Desktop config", file=sys.stderr)
             return ERROR
-    lost = before - set(final)
-    if lost:
-        print(f"these MCP servers were lost: {', '.join(sorted(lost))}", file=sys.stderr)
+    if before - final.keys():
+        print("an existing MCP server is missing from the saved Claude Desktop config", file=sys.stderr)
         return ERROR
     return MERGED
 

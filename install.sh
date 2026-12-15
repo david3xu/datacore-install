@@ -992,15 +992,21 @@ register_clients() {
     elif ! command -v python3 >/dev/null 2>&1; then
       info "python3 not available; merge $_dsnip into $_dcfg yourself"
     else
-      _dmerr=$(python3 "$BIN_DIR/lib/install-desktop-entry.py" "$_dcfg" "$_dsnip" 2>&1)
-      case $? in
-        0) ok "registered with Claude Desktop"
-           REGISTERED="${REGISTERED:+$REGISTERED, }Claude Desktop" ;;
-        1) info "the generated Claude Desktop entry named no server; skipped" ;;
-        *) info "could not register with Claude Desktop"
-           [ -n "$_dmerr" ] && say "    $_dmerr"
-           say "    Merge it yourself: $_dsnip -> $_dcfg" ;;
-      esac
+      if _dmerr=$(python3 -I "$BIN_DIR/lib/install-desktop-entry.py" "$_dcfg" "$_dsnip" 2>&1); then
+        ok "registered with Claude Desktop"
+        REGISTERED="${REGISTERED:+$REGISTERED, }Claude Desktop"
+      elif [ "$?" -eq 1 ] && [ -z "$_dmerr" ]; then
+        info "the generated Claude Desktop entry named no server; skipped"
+      else
+        _dmstatus="Claude Desktop registration failed."
+        if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
+          _dmversion=${BUNDLE_DIR##*/}
+          _dmstatus="Datacore ${_dmversion#datacore-local-edition-} was promoted. $_dmstatus"
+        fi
+        die "$_dmstatus" "$_dmerr" \
+          'Fix the reported problem, then retry the merge from the active bundle directory:' \
+          '  python3 -I ../../bin/lib/install-desktop-entry.py "$HOME/Library/Application Support/Claude/claude_desktop_config.json" generated/claude-desktop.mcp.json'
+      fi
     fi
   fi
 }

@@ -55,10 +55,10 @@ exclusions preserved. On macOS, the 0.1.95 bridge stays stopped. If you return
 to 0.1.95 and need the bridge, run `./start-host-worker-bridge.sh` from that
 bundle.
 
-A Claude Desktop registration error can make `datacore update` exit after
-it has promoted 0.1.96. If it reports that error, 0.1.96 is installed and
-running, and dispatch is still held.
-Fix the reported error and [retry Claude Desktop registration](#retry-claude-desktop-registration).
+If the Claude Desktop config merge fails, `datacore update` exits with an
+error. It prints the merge diagnostic and confirms that it promoted 0.1.96.
+The new version stays running with dispatch held. Fix the reported problem
+and [retry Claude Desktop registration](#retry-claude-desktop-registration).
 
 In 0.1.96, durable receipts record when each worker run launches and ends
 (R-2, #95), and Runtime authorizes each worker launch once (B-2c, #98).
@@ -67,13 +67,12 @@ Verdicts can include reported check results (R-3a, #99). See the
 
 ### Retry Claude Desktop registration
 
-After fixing the reported error, run the bundle's config writer and the
-installer's merge command against the same install root.
+After fixing the reported error, retry the merge with the snippet the
+installer already generated. Use the same `install_root` you updated.
 
 ```sh
 cd -P "$install_root/current" &&
-  PATH="$install_root/bin:$PATH" ./write-claude-desktop-config.sh &&
-  python3 "$install_root/bin/lib/install-desktop-entry.py" \
+  python3 -I ../../bin/lib/install-desktop-entry.py \
     "$HOME/Library/Application Support/Claude/claude_desktop_config.json" \
     generated/claude-desktop.mcp.json
 ```
