@@ -56,7 +56,8 @@ to 0.1.95 and need the bridge, run `./start-host-worker-bridge.sh` from that
 bundle.
 
 If the Claude Desktop config merge fails, `datacore update` exits with an
-error. It prints the merge diagnostic and confirms that it promoted 0.1.96.
+error. It confirms that it promoted 0.1.96 and prints a recognized merge
+diagnostic or a generic message if the merge helper failed unexpectedly.
 The new version stays running with dispatch held. Fix the reported problem
 and [retry Claude Desktop registration](#retry-claude-desktop-registration).
 
@@ -72,7 +73,7 @@ installer already generated. Use the same `install_root` you updated.
 
 ```sh
 cd -P "$install_root/current" &&
-  python3 -I ../../bin/lib/install-desktop-entry.py \
+  python3 -I "$install_root/bin/lib/install-desktop-entry.py" \
     "$HOME/Library/Application Support/Claude/claude_desktop_config.json" \
     generated/claude-desktop.mcp.json
 ```

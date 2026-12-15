@@ -909,6 +909,46 @@ ensure_front_door_identity() {
   fi
 }
 
+claude_desktop_merge_diagnostic() {
+  # Accept only complete diagnostics from install-desktop-entry.py. Python's
+  # own errors and tracebacks can contain paths or config values.
+  case "$1" in
+    'claude_desktop_config.json is not a JSON object'|\
+    'claude_desktop_config.json has a non-object "mcpServers"'|\
+    'claude_desktop_config.json has no "mcpServers" object after writing'|\
+    'the generated entry does not match the saved Claude Desktop config'|\
+    'an existing MCP server is missing from the saved Claude Desktop config')
+      printf '%s\n' "$1"
+      return
+      ;;
+  esac
+
+  _dmoperation=${1%%: *}
+  case "$_dmoperation" in
+    'could not read the generated Claude Desktop entry'|\
+    'could not read claude_desktop_config.json'|\
+    'could not rewrite claude_desktop_config.json'|\
+    'wrote claude_desktop_config.json but could not read it back') ;;
+    *) return 1 ;;
+  esac
+  _dmdetail=${1#*: }
+  case "$_dmdetail" in
+    'invalid JSON'|'invalid text encoding'|'JSON is nested too deeply'|\
+    'filesystem error'|'No such file or directory'|'Permission denied'|\
+    'Operation not permitted'|'Not a directory'|'Is a directory'|\
+    'Read-only file system'|'No space left on device'|'Input/output error') ;;
+    'invalid JSON at line '*', column '*)
+      _dmline=${_dmdetail#invalid JSON at line }
+      _dmcolumn=${_dmline#*, column }
+      _dmline=${_dmline%%, column *}
+      case "$_dmline" in ''|*[!0123456789]*) return 1 ;; esac
+      case "$_dmcolumn" in ''|*[!0123456789]*) return 1 ;; esac
+      ;;
+    *) return 1 ;;
+  esac
+  printf '%s: %s\n' "$_dmoperation" "$_dmdetail"
+}
+
 register_clients() {
   if [ "${DATACORE_SKIP_CLIENT_REGISTRATION:-0}" = 1 ]; then
     info "skipping client registration (DATACORE_SKIP_CLIENT_REGISTRATION)"
@@ -992,20 +1032,26 @@ register_clients() {
     elif ! command -v python3 >/dev/null 2>&1; then
       info "python3 not available; merge $_dsnip into $_dcfg yourself"
     else
-      if _dmerr=$(python3 -I "$BIN_DIR/lib/install-desktop-entry.py" "$_dcfg" "$_dsnip" 2>&1); then
+      _dmexit=0
+      _dmerr=$(python3 -I "$BIN_DIR/lib/install-desktop-entry.py" "$_dcfg" "$_dsnip" 2>&1) || _dmexit=$?
+      if [ "$_dmexit" -eq 0 ]; then
         ok "registered with Claude Desktop"
         REGISTERED="${REGISTERED:+$REGISTERED, }Claude Desktop"
-      elif [ "$?" -eq 1 ] && [ -z "$_dmerr" ]; then
+      elif [ "$_dmexit" -eq 1 ] && [ -z "$_dmerr" ]; then
         info "the generated Claude Desktop entry named no server; skipped"
       else
+        if [ "$_dmexit" -ne 3 ] || ! _dmdiagnostic=$(claude_desktop_merge_diagnostic "$_dmerr"); then
+          _dmdiagnostic="The Claude Desktop merge helper failed unexpectedly."
+        fi
         _dmstatus="Claude Desktop registration failed."
         if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
           _dmversion=${BUNDLE_DIR##*/}
           _dmstatus="Datacore ${_dmversion#datacore-local-edition-} was promoted. $_dmstatus"
         fi
-        die "$_dmstatus" "$_dmerr" \
-          'Fix the reported problem, then retry the merge from the active bundle directory:' \
-          '  python3 -I ../../bin/lib/install-desktop-entry.py "$HOME/Library/Application Support/Claude/claude_desktop_config.json" generated/claude-desktop.mcp.json'
+        die "$_dmstatus" "$_dmdiagnostic" \
+          'Set install_root to the absolute path of the install you updated, then retry the merge:' \
+          '  cd -P "$install_root/current" &&' \
+          '    python3 -I "$install_root/bin/lib/install-desktop-entry.py" "$HOME/Library/Application Support/Claude/claude_desktop_config.json" generated/claude-desktop.mcp.json'
       fi
     fi
   fi

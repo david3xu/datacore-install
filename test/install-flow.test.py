@@ -355,8 +355,13 @@ start_stack
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / "calls").read_text().splitlines(), ["callback"])
 
-    def test_desktop_merge_failure_reports_promotion_and_a_working_retry(self):
+    def prepare_desktop_merge(self, *, symlink_versions=False):
         root = self.home / "install"
+        if symlink_versions:
+            versions = self.home / "relocated bundles" / "versions"
+            versions.mkdir(parents=True)
+            root.mkdir()
+            (root / "versions").symlink_to(versions, target_is_directory=True)
         bundle = root / "versions" / "datacore-local-edition-0.1.96"
         previous = bundle.with_name("datacore-local-edition-0.1.95")
         previous.mkdir(parents=True)
@@ -374,44 +379,87 @@ start_stack
 
         config = self.home / "Library/Application Support/Claude/claude_desktop_config.json"
         config.parent.mkdir(parents=True)
-        setup = self.installer_with_local_bundle() + """
-BIN_DIR="$INSTALL_ROOT/bin"
+        helper = root / "bin" / "lib" / "install-desktop-entry.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_bytes((REPO / "lib" / helper.name).read_bytes())
+        return bundle, config, entry, helper
+
+    def run_desktop_registration(self):
+        return shell(self.installer_with_local_bundle() + """
+export DATACORE_INSTALL_ROOT
 BUNDLE_DIR="$INSTALL_ROOT/versions/datacore-local-edition-0.1.96"
 RUNTIME_URL=http://runtime.invalid
 ensure_front_door_identity() { :; }
 mcp_bundle_works() { :; }
 claude() { return 1; }
-mkdir -p "$BIN_DIR/lib"
-cp lib/install-desktop-entry.py "$BIN_DIR/lib/"
 point_current_at "$BUNDLE_DIR"
 register_clients
-"""
-        retry = (
-            'python3 -I ../../bin/lib/install-desktop-entry.py '
-            '"$HOME/Library/Application Support/Claude/claude_desktop_config.json" '
-            "generated/claude-desktop.mcp.json"
-        )
+""", self.home)
+
+    def test_desktop_merge_failure_reports_promotion_and_recognized_diagnostics(self):
+        bundle, config, _, _ = self.prepare_desktop_merge()
         for content, diagnostic in (
             (b'{"mcpServers": "fixture-config-value"}',
              'claude_desktop_config.json has a non-object "mcpServers"'),
             (b'{"mcpServers": {"test": {"env": {"TOKEN": "fixture-config-value\xff"}}}}',
              "could not read claude_desktop_config.json: invalid text encoding"),
+            (b'{"mcpServers":\n}', "could not read claude_desktop_config.json: invalid JSON at line 2, column 1"),
         ):
             with self.subTest(diagnostic=diagnostic):
                 config.write_bytes(content)
-                result = shell(setup, self.home)
+                result = self.run_desktop_registration()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
                 self.assertIn("Datacore 0.1.96 was promoted.", result.stderr)
-                self.assertIn(retry, result.stderr)
                 self.assertNotIn(diagnostic, result.stdout)
                 self.assertNotIn("fixture-", result.stdout + result.stderr)
-                self.assertEqual(current.resolve(), bundle.resolve())
+                self.assertEqual((self.home / "install" / "current").resolve(), bundle.resolve())
                 self.assertEqual(config.read_bytes(), content)
+
+    def test_unexpected_desktop_merge_failures_hide_paths_and_env_values(self):
+        _, config, _, helper = self.prepare_desktop_merge()
+        config.write_text("{}")
+        helper.unlink()
+        failures = {
+            "missing helper": None,
+            "python exception": """import os, sys
+raise RuntimeError(f"{sys.argv[1]} {os.environ['CLAUDE_CODE_TOKEN']}")
+""",
+            "unexpected merge diagnostic": """import os, sys
+print(f"could not read claude_desktop_config.json: invalid JSON at line 1, column 1 "
+      f"{os.environ['DATACORE_INSTALL_ROOT']} {os.environ['CLAUDE_CODE_TOKEN']}", file=sys.stderr)
+raise SystemExit(3)
+""",
+        }
+        for label, helper_source in failures.items():
+            with self.subTest(label=label):
+                if helper_source is not None:
+                    helper.write_text(helper_source)
+                result = self.run_desktop_registration()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("The Claude Desktop merge helper failed unexpectedly.", result.stderr)
+                for forbidden in (str(self.home), "fixture-registration-token", "Traceback", "invalid JSON"):
+                    self.assertFalse(forbidden in result.stdout or forbidden in result.stderr,
+                                     "unexpected Python output reached the terminal")
+
+    def test_desktop_merge_retry_uses_install_root_with_symlinked_versions(self):
+        bundle, config, entry, helper = self.prepare_desktop_merge(symlink_versions=True)
+        self.assertNotEqual(bundle.resolve().parents[1] / "bin" / "lib" / helper.name, helper)
+        config.write_text('{"mcpServers": null}')
+        result = self.run_desktop_registration()
+        self.assertNotEqual(result.returncode, 0)
+        retry = [line.strip() for line in result.stderr.splitlines()
+                 if line.startswith(("  cd -P ", "    python3 -I "))]
+        self.assertEqual(retry, [
+            'cd -P "$install_root/current" &&',
+            'python3 -I "$install_root/bin/lib/install-desktop-entry.py" '
+            '"$HOME/Library/Application Support/Claude/claude_desktop_config.json" '
+            "generated/claude-desktop.mcp.json",
+        ])
 
         existing = {"other": {"command": "other", "env": {"TOKEN": "fixture-config-value"}}}
         config.write_text(json.dumps({"mcpServers": existing}))
-        result = shell('cd -P "$HOME/install/current"\n' + retry, self.home)
+        result = shell('install_root="$HOME/install"\n' + "\n".join(retry), self.home)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(config.read_text()), {"mcpServers": {**existing, "datacore": entry}})
 
