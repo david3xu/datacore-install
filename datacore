@@ -128,17 +128,31 @@ with_colima() {
   _colima_mode=$1; shift
   if [ "$(uname -s)" = Darwin ]; then
     _colima_lib="$_SELF_DIR/lib/colima.sh"
-    [ -f "$_colima_lib" ] ||
-      die "The Colima helper is missing. Re-run the installer to restore it."
-    . "$_colima_lib"
-    prepare_colima_bundle "$C"
-    if [ "$_colima_mode" = start ]; then
-      require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1
-      ensure_colima_runtime
-      require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1
-    else
-      require_colima_runtime
+    if [ ! -f "$_colima_lib" ]; then
+      [ "$_colima_mode" = remove ] ||
+        die "The Colima helper is missing. Re-run the installer to restore it."
+    elif . "$_colima_lib" && _saved_project=$(read_colima_bundle_project "$C"); then
+      if [ -n "$_saved_project" ]; then export_colima_project "$_saved_project"; fi
+      case "$_colima_mode" in
+        start)
+          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1
+          ensure_colima_runtime
+          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" || exit 1 ;;
+        remove)
+          if _pinned_host=$(select_colima_target && colima_reachable && printf '%s\n' "$DOCKER_HOST"); then
+            unset DOCKER_CONTEXT
+            DOCKER_HOST=$_pinned_host; export DOCKER_HOST
+          else
+            export DATACORE_CONNECT_SKIP_REVOKE=1
+          fi ;;
+        *) require_colima_runtime ;;
+      esac
+      "$@"
+      return
+    elif [ "$_colima_mode" != remove ]; then
+      exit 1
     fi
+    export DATACORE_CONNECT_SKIP_REVOKE=1
   fi
   "$@"
 }
@@ -247,6 +261,7 @@ EOF
   connect)
     case "${1:-}" in
       ''|-*|help|list|serve) run_lib_script connect.sh "$@" ;;
+      remove) with_colima remove run_lib_script connect.sh "$@" ;;
       *) with_colima pin run_lib_script connect.sh "$@" ;;
     esac
     ;;

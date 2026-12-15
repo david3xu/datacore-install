@@ -331,7 +331,7 @@ if (cmd === "remove") {
   const doc = load();
   const had = doc.front_doors[name];
   if (!had) die(`'${name}' is not connected. See: datacore connect list`);
-  const run = composeRunner();
+  const run = process.env.DATACORE_CONNECT_SKIP_REVOKE === "1" ? null : composeRunner();
   let revoked = false;
   if (run) {
     const res = runtimeCli(run, ["agent-revoke", "--agent-id", had.agent_id]);

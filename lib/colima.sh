@@ -16,36 +16,71 @@ select_colima_target() {
   export DOCKER_HOST
 }
 
-require_colima_bundle_env() (
+read_colima_bundle_project() (
   [ -n "$1" ] || exit 0
   _env=$1/.env
   [ -e "$_env" ] || [ -L "$_env" ] || exit 0
-  # Stock bundles overlay dotenv assignments verbatim after removing paired quotes.
-  # Inspect every assignment without sourcing the file or emitting any value.
-  if [ ! -f "$_env" ] || ! _key=$(LC_ALL=C awk '
-    # Stock dotenv accepts Unicode leading whitespace. Treat non-ASCII
-    # leading bytes conservatively so they cannot hide a target assignment.
-    { sub(/\r$/, ""); sub(/^[[:space:]\200-\377]+/, "") }
-    match($0, /^(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*[:=]/) {
+  # Validate before a bundle or Compose can interpret the file. Only return
+  # the project identity on success, and never include values in diagnostics.
+  # BSD awk truncates records at NUL, so turn it into a detectable control byte.
+  if [ ! -f "$_env" ] || ! _result=$(
+    {
+      { LC_ALL=C tr '\000' '\001' || printf '\001\n'; } | LC_ALL=C awk '
+    # UTF-8 whitespace other than ASCII space, controls and line separators.
+    BEGIN { unicode_space = "\302\240|\341\232\200|\342\200[\200-\212\257]|\342\201\237|\343\200\200|\357\273\277" }
+    function invalid() { error = "line:" NR; exit }
+    /[[:cntrl:]]|\302[\200-\237]|\342\200[\250\251]|\357\277\275/ { invalid() }
+    /^$/ || /^ *#/ { next }
+    {
+      if (!match($0, /^(export )?[A-Z_][A-Z0-9_]*=/)) invalid()
+      value = substr($0, RLENGTH + 1)
       key = substr($0, 1, RLENGTH - 1)
-      sub(/^export[[:space:]]+/, "", key)
-      sub(/[[:space:]]+$/, "", key)
-      if (key ~ /^(HOME|DOCKER_(HOST|CONTEXT|CONFIG|CERT_PATH|TLS_VERIFY)|COMPOSE_(PROJECT_NAME|CONTEXT|DOCKER_CONTEXT|DOCKER_HOST|FILE|ENV_FILES|DISABLE_ENV_FILE|PATH_SEPARATOR))$/) {
-        print key
+      sub(/^export /, "", key)
+      if (value ~ ("^( |" unicode_space ")")) invalid()
+      if (value ~ /^["\047]/) {
+        if (!match(value, /^("([^"\\]|\\.)*"|\047[^\047]*\047)/) ||
+            substr(value, RLENGTH + 1) !~ /^( +#.*| *)$/) invalid()
+        value = substr(value, 2, RLENGTH - 2)
+      } else {
+        sub(/ +#.*/, "", value)
+        if (value ~ unicode_space || value ~ / +[A-Za-z_][A-Za-z0-9_]* *=/) invalid()
+        sub(/ *$/, "", value)
+      }
+      if (key == "HOME" || key ~ /^DOCKER_/ || (key ~ /^COMPOSE_/ && key != "COMPOSE_PROJECT_NAME")) {
+        error = "key:" key
         exit
       }
+      if (key == "COMPOSE_PROJECT_NAME" || key == "DATACORE_LOCAL_COMPOSE_PROJECT") project[key] = value
     }
-  ' "$_env" 2>/dev/null); then
+    END {
+      if (error != "") print error
+      else if (project["COMPOSE_PROJECT_NAME"] != "") print "project:" project["COMPOSE_PROJECT_NAME"]
+      else print "project:" project["DATACORE_LOCAL_COMPOSE_PROJECT"]
+    }
+      '
+    } 2>/dev/null < "$_env"
+  ); then
     die "[bundle_docker_target_override] Could not inspect $_env." \
       "Make the bundle's .env a readable file, then retry."
   fi
-  [ -z "$_key" ] || die "[bundle_docker_target_override] $_key in $_env can override the Colima target." \
-    "Remove the $_key assignment from that file, then retry."
+  case "$_result" in
+    line:*) die "[bundle_env_unparseable] Bundle .env line ${_result#line:}." ;;
+    key:*) _key=${_result#key:}
+      die "[bundle_docker_target_override] $_key in $_env can override the Colima target." \
+        "Remove the $_key assignment from that file, then retry." ;;
+    project:*) printf '%s\n' "${_result#project:}" ;;
+  esac
 )
+
+export_colima_project() {
+  COMPOSE_PROJECT_NAME=$1
+  DATACORE_LOCAL_COMPOSE_PROJECT=$1
+  export COMPOSE_PROJECT_NAME DATACORE_LOCAL_COMPOSE_PROJECT
+}
 
 prepare_colima_bundle() {
   for _colima_bundle do
-    require_colima_bundle_env "$_colima_bundle" || exit 1
+    read_colima_bundle_project "$_colima_bundle" >/dev/null || exit 1
   done
   select_colima_target
 }

@@ -120,15 +120,13 @@ probes. Once a candidate may have launched, stop it on Colima during failure cle
 of Desktop's state. When an explicit installer root lacks its wrapper,
 ask the user to repair the installed command and return an error.
 
-Reject saved `HOME`, `DOCKER_HOST`, `DOCKER_CONTEXT`, `DOCKER_CONFIG`, `DOCKER_CERT_PATH`,
-`DOCKER_TLS_VERIFY`, and Compose keys that select a project, file or daemon in macOS bundle `.env`
-files. These include `COMPOSE_PROJECT_NAME`, `COMPOSE_FILE`, `COMPOSE_ENV_FILES`,
-`COMPOSE_DISABLE_ENV_FILE`, `COMPOSE_PATH_SEPARATOR`, `COMPOSE_CONTEXT`, `COMPOSE_DOCKER_CONTEXT`
-and `COMPOSE_DOCKER_HOST`. Match keys case-sensitively after trimming whitespace and an optional
-`export` prefix. Return `[bundle_docker_target_override]` with the key and filename and omit the
-assignment value. Preserve the Colima environment through bundle env loading. For installer-managed
-macOS environments, save the project as `DATACORE_LOCAL_COMPOSE_PROJECT`. If an older installer
-wrote `COMPOSE_PROJECT_NAME`, rename the key and keep its value to retain the existing project.
+In macOS bundle `.env` files, require LF line endings and one assignment per line, with an ASCII
+uppercase key directly followed by `=` and an optional exact `export ` prefix. Comment lines may
+have ASCII spaces before `#`. Report malformed syntax as `[bundle_env_unparseable]` with the line
+number. Reject `HOME`, all `DOCKER_*` keys, and all `COMPOSE_*` keys except
+`COMPOSE_PROJECT_NAME`. Return `[bundle_docker_target_override]` with the key and filename and omit
+the assignment value. Preserve the Colima environment and the saved `COMPOSE_PROJECT_NAME` through
+bundle env loading and every Compose launch. The project name is the existing stack's identity.
 
 In `support/launchd/install-macos-login-agent.ts`, pass the resolved installer root into the plist
 when it invokes the launcher. Add optional `installRoot` to `LaunchAgentOptions` and emit the

@@ -280,7 +280,7 @@ class InstallFlowTests(unittest.TestCase):
               test "${TEST_DESKTOP_DOWN:-0}" = 0 || exit 1
               shift 2
               case "$*" in
-                'ps -a -q --filter label=com.docker.compose.project=datacore-local')
+                "ps -a -q --filter label=com.docker.compose.project=${TEST_COMPOSE_PROJECT:-datacore-local}")
                   test "${TEST_DESKTOP_LIST_FAILS:-0}" = 0 || exit 1
                   if [ "${TEST_DESKTOP_STACK:-absent}" != absent ]; then echo desktop-container; fi ;;
                 info) ;;
@@ -355,7 +355,7 @@ class InstallFlowTests(unittest.TestCase):
                 fi
                 exit 0 ;;
               ps)
-                case "$*" in *label=com.docker.compose.project=datacore-local) ;; *) exit 92 ;; esac
+                case "$*" in *"label=com.docker.compose.project=${TEST_COMPOSE_PROJECT:-datacore-local}") ;; *) exit 92 ;; esac
                 test "$2" = -q
                 case "$(cat "$HOME/stack-state")" in
                   'old running') echo previous-container ;;
@@ -371,8 +371,14 @@ class InstallFlowTests(unittest.TestCase):
             if [ "${1:-}" = compose ]; then shift; fi
             if [ "${1:-}" = run ]; then
               bundle=$(cat "$HOME/compose-source")
+              shift 11
             else
               bundle=$PWD
+            fi
+            if [ -n "${TEST_COMPOSE_PROJECT:-}" ]; then
+              test "$COMPOSE_PROJECT_NAME" = "$TEST_COMPOSE_PROJECT"
+              test "$1:$2" = "-p:$TEST_COMPOSE_PROJECT"
+              touch "$HOME/custom-compose-project-verified"
             fi
             case "$bundle" in
               "$TEST_PREVIOUS") echo 'unsafe previous stack start' >> "$HOME/calls"; exit 96 ;;
@@ -452,19 +458,29 @@ class InstallFlowTests(unittest.TestCase):
               fi
             }
             crash_at backup-taken
+            compose_child() {
+              if [ "${TEST_FILTER_COMPOSE_ENV:-0}" = 1 ]; then
+                env -i HOME="$HOME" PATH="$PATH" TEST_PLATFORM="$TEST_PLATFORM" \
+                  TEST_DATA="$TEST_DATA" TEST_PREVIOUS="$TEST_PREVIOUS" TEST_COMPOSE_PROJECT="$TEST_COMPOSE_PROJECT" \
+                  TEST_DESKTOP_CONTEXT="$TEST_DESKTOP_CONTEXT" TEST_DESKTOP_DOWN="$TEST_DESKTOP_DOWN" "$@"
+              else
+                "$@"
+              fi
+            }
             compose() (
               bundle=$1
               shift
+              project=${DATACORE_LOCAL_COMPOSE_PROJECT:-test}
               case "$COMPOSE_MODE" in
-                plugin) cd "$bundle"; docker compose -p test -f docker-compose.yml "$@" ;;
-                standalone) cd "$bundle"; docker-compose -p test -f docker-compose.yml "$@" ;;
+                plugin) cd "$bundle"; compose_child docker compose -p "$project" -f docker-compose.yml "$@" ;;
+                standalone) cd "$bundle"; compose_child docker-compose -p "$project" -f docker-compose.yml "$@" ;;
                 fallback)
                   mkdir -p "$HOME/compose workspace"
                   cp "$bundle/.env" "$HOME/compose workspace/.env"
                   printf '%s\n' "$bundle" > "$HOME/compose-source"
-                  docker run --rm --entrypoint /docker-compose -v socket:socket \
+                  compose_child docker run --rm --entrypoint /docker-compose -v socket:socket \
                     -v "$HOME/compose workspace:/workspace" -w /workspace docker/compose-bin \
-                    -p test -f docker-compose.yml "$@" ;;
+                    -p "$project" -f docker-compose.yml "$@" ;;
               esac
             )
             compose "$PWD" up -d --pull never postgres runtime
@@ -1028,16 +1044,16 @@ class InstallFlowTests(unittest.TestCase):
             config = bundle / ".env"
             original = config.read_bytes()
             for key, assignment in (
-                ("HOME", b' \texport HOME = "fixture-private-home"\r\n'),
-                ("DOCKER_CONTEXT", b' \texport DOCKER_CONTEXT = "colima"\r\n'),
+                ("HOME", b'export HOME="fixture-private-home"\n'),
+                ("DOCKER_CONTEXT", b'export DOCKER_CONTEXT="colima"\n'),
                 ("DOCKER_HOST", b"DOCKER_HOST=fixture-private-host\n"),
-                ("DOCKER_HOST", b"\xc2\xa0DOCKER_HOST=fixture-private-host\n"),
                 ("DOCKER_CONFIG", b"DOCKER_CONFIG=fixture-private-config\n"),
                 ("DOCKER_CERT_PATH", b"DOCKER_CERT_PATH=fixture-private-cert\n"),
                 ("DOCKER_TLS_VERIFY", b"DOCKER_TLS_VERIFY=fixture-private-tls\n"),
-                ("COMPOSE_PROJECT_NAME", b"COMPOSE_PROJECT_NAME=fixture-private-project\n"),
+                ("DOCKER_API_VERSION", b"DOCKER_API_VERSION=fixture-private-version\n"),
                 ("COMPOSE_FILE", b"COMPOSE_FILE=fixture-private-file\n"),
                 ("COMPOSE_ENV_FILES", b"COMPOSE_ENV_FILES=fixture-private-env-files\n"),
+                ("COMPOSE_PROFILES", b"COMPOSE_PROFILES=fixture-private-profile\n"),
             ):
                 with self.subTest(bundle=bundle.name, key=key):
                     config.write_bytes(original + assignment)
@@ -1052,12 +1068,63 @@ class InstallFlowTests(unittest.TestCase):
                     self.assertFalse((self.home / "calls").exists())
                     self.assertFalse((root / ".pre-update-backup").exists())
                     self.assertEqual(config.read_bytes(), original + assignment)
-            config.write_bytes(original + b'# DOCKER_HOST=comment\nhome=lowercase\nCOMPOSE_PROFILES=litellm\n')
+            config.write_bytes(original + b'  # DOCKER_HOST=comment\nexport TEST_SETTING="test value"\n')
 
         result = self.run_transactional_startup(fixture, MISSING_CLI, macos)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("stop previous", (self.home / "calls").read_text())
         self.assertIn("candidate doctor", (self.home / "calls").read_text())
+
+    def test_macos_update_refuses_malformed_bundle_env_before_any_bundle_child(self):
+        fixture = self.prepare_upgrade()
+        root, previous, target, _, _ = fixture
+        for bundle in (previous, target):
+            config = bundle / ".env"
+            original = config.read_bytes()
+            for label, assignment in (
+                ("NBSP before equals", b"DOCKER_HOST\xc2\xa0=fixture-private-host\n"),
+                ("NBSP after export", b"export \xc2\xa0DOCKER_HOST=fixture-private-host\n"),
+                ("NBSP in bare value", b"SETTING=fixture-private\xc2\xa0DOCKER_HOST=fixture-private-host\n"),
+                ("quoted second assignment", b'SETTING="fixture-private" DOCKER_HOST=fixture-private-host\n'),
+                ("unquoted second assignment", b'SETTING=fixture-private DOCKER_HOST=fixture-private-host\n'),
+                ("CRLF", b"DOCKER_HOST=fixture-private-host\r\n"),
+                ("vertical tab", b"\vDOCKER_HOST=fixture-private-host\n"),
+                ("tab", b"export\tDOCKER_HOST=fixture-private-host\n"),
+                ("tab before comment", b"\t# fixture-private\n"),
+                ("NUL", b"SETTING=fixture-private\0 DOCKER_HOST=fixture-private-host\n"),
+                ("lowercase", b"setting=fixture-private\n"),
+            ):
+                with self.subTest(bundle=bundle.name, syntax=label):
+                    config.write_bytes(original + assignment)
+                    failed = self.run_transactional_startup(fixture, MISSING_CLI, "export TEST_PLATFORM=macos")
+                    self.assertEqual(failed.returncode, 1, failed.stderr)
+                    self.assertEqual(failed.stderr.strip().removeprefix("Install stopped. "),
+                                     "[bundle_env_unparseable] Bundle .env line 3.")
+                    self.assertNotIn("fixture-private", failed.stdout)
+                    self.assertFalse((self.home / "calls").exists())
+                    self.assertFalse((root / ".pre-update-backup").exists())
+            config.write_bytes(original)
+
+    def test_macos_update_carries_saved_project_to_each_filtered_compose_child(self):
+        for mode in ("plugin", "standalone", "fallback"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(dir=self.tmp.name) as directory:
+                self.home = Path(directory)
+                fixture = self.prepare_upgrade()
+                root, previous, target, _, _ = fixture
+                assignment = 'export COMPOSE_PROJECT_NAME="fixture-custom" # existing project\n'
+                for bundle in (previous, target):
+                    with (bundle / ".env").open("a") as config:
+                        config.write(assignment)
+                result = self.run_transactional_startup(
+                    fixture, MISSING_CLI,
+                    f"COMPOSE_MODE={mode}\n"
+                    "export TEST_PLATFORM=macos TEST_FILTER_COMPOSE_ENV=1 TEST_COMPOSE_PROJECT=fixture-custom "
+                    "TEST_DESKTOP_CONTEXT=1 TEST_DESKTOP_DOWN=1",
+                    args=("--confirm-no-docker-desktop-stack",),
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((self.home / "custom-compose-project-verified").exists())
+                self.assertTrue((root / "current/.env").read_text().endswith(assignment))
 
     def test_macos_recovery_rechecks_the_saved_target_before_running_bundle_children(self):
         fixture = self.prepare_upgrade()
@@ -1576,6 +1643,7 @@ start_stack
         (root / "current").unlink()
         executable(target / "install-datacore-local.sh", """
             test "$DATACORE_LOCAL_COMPOSE_PROJECT" = fixture-project
+            test "$COMPOSE_PROJECT_NAME" = fixture-project
             docker ps -q --filter label=com.docker.compose.project=datacore-local
             sh -eu "$DATACORE_LOCAL_EDITION_STARTUP_GATE"
         """)
@@ -1600,8 +1668,7 @@ main "$@"
         self.assertEqual((self.home / "calls").read_text().splitlines(), ["start colima", "callback"])
         self.assertTrue((root / "bin/lib/colima.sh").exists())
         config = (root / "current/.env").read_text().splitlines()
-        self.assertIn("DATACORE_LOCAL_COMPOSE_PROJECT=fixture-project", config)
-        self.assertFalse(any(line.startswith("COMPOSE_PROJECT_NAME=") for line in config))
+        self.assertIn("COMPOSE_PROJECT_NAME=fixture-project", config)
         self.assertTrue(all(line.startswith("colima ")
                             for line in (self.home / "docker-routing").read_text().splitlines()))
         self.assertFalse((self.home / "desktop-probes").exists())

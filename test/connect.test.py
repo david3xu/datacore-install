@@ -10,7 +10,8 @@ import sys
 import tempfile
 import unittest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "lib" / "connect.sh"
+REPO = Path(__file__).resolve().parents[1]
+SCRIPT = REPO / "lib" / "connect.sh"
 NODE = shutil.which("node")
 SCOPES = "events:read,events:write,facts:read,tasks:read,tasks:write"
 
@@ -66,7 +67,7 @@ else:
 """)
         docker.chmod(0o755)
 
-    def run(self, *args, stdin=None):
+    def run(self, *args, stdin=None, via_cli=False):
         env = {
             "PATH": f"{self.bin}:/usr/bin:/bin",
             "HOME": str(self.home),
@@ -76,7 +77,8 @@ else:
             "CONNECT_TEST_LOG": str(self.log),
             "CONNECT_TEST_REQUESTS": str(self.requests),
         }
-        return subprocess.run(["sh", str(SCRIPT), *args], input=stdin, capture_output=True, text=True, env=env, timeout=30)
+        command = [str(REPO / "datacore"), "connect"] if via_cli else [str(SCRIPT)]
+        return subprocess.run(["sh", *command, *args], input=stdin, capture_output=True, text=True, env=env, timeout=30)
 
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -268,6 +270,29 @@ class ConnectTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("revoke muse-front-door", self.f.calls())
         self.assertEqual(self.f.doc()["front_doors"], {})
+
+    def test_remove_works_through_macos_wrapper_with_colima_offline(self):
+        self.assertEqual(self.f.run("muse", "--write").returncode, 0)
+        with (self.f.root / "current/.env").open("a") as config:
+            config.write('export COMPOSE_PROJECT_NAME="fixture-project"\n')
+        for name, script in {
+            "uname": "printf '%s\\n' Darwin",
+            "id": """printf 'test:*:1:1::0:0:Test:%s:/bin/sh\\n' "$HOME" """,
+            "docker": 'touch "$HOME/docker-called"; exit 1',
+            "colima": 'touch "$HOME/colima-called"; exit 1',
+        }.items():
+            path = self.f.bin / name
+            path.write_text("#!/bin/sh\n" + script + "\n")
+            path.chmod(0o755)
+
+        r = self.f.run("remove", "muse", via_cli=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.f.doc()["front_doors"], {})
+        self.assertFalse(self.f.launcher.exists())
+        self.assertFalse((self.f.home / "docker-called").exists())
+        self.assertFalse((self.f.home / "colima-called").exists())
+        self.assertIn("Once Datacore is running, revoke it", r.stdout)
+        self.assertIn("docker compose -p fixture-project exec -T runtime /app/datacore agent-revoke", r.stdout)
 
     def test_a_corrupt_state_file_is_reported_not_overwritten(self):
         self.f.data.mkdir(parents=True)

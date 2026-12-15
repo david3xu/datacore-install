@@ -135,8 +135,9 @@ Docker socket under your account's home directory. They ignore `DOCKER_CONTEXT` 
 `DOCKER_HOST` pointing elsewhere. On **Linux**, use native Docker Engine.
 
 If `[bundle_docker_target_override]` appears, remove the named assignment from the bundle
-`.env` file shown in the error and retry. For `COMPOSE_PROJECT_NAME`, rename the key to
-`DATACORE_LOCAL_COMPOSE_PROJECT` and keep its value so the install keeps using the same project.
+`.env` file shown in the error and retry. Keep `COMPOSE_PROJECT_NAME` and its value to preserve
+the stack's identity. If `[bundle_env_unparseable]` appears, fix the reported line. Use LF line
+endings, one uppercase `KEY=value` assignment per line and an optional `export ` prefix.
 
 ### Move an existing macOS install from Docker Desktop to Colima
 

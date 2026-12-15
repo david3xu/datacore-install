@@ -421,7 +421,7 @@ prepare_previous_runtime() {
   DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
     die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME. Repair $PREVIOUS_DIR/.env, then run: datacore update"
   if [ "$PLATFORM_OS" = macos ]; then
-    _old_project=$(update_env_value "$PREVIOUS_DIR/.env" DATACORE_LOCAL_COMPOSE_PROJECT)
+    _old_project=$(read_colima_bundle_project "$PREVIOUS_DIR") || exit 1
   else
     _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
   fi
@@ -651,6 +651,7 @@ prepare_env() {
     if [ "${PLATFORM_OS:-}" = macos ]; then
       prepare_colima_bundle "$BUNDLE_DIR"
       require_colima_runtime
+      export_colima_project "$COMPOSE_PROJECT"
     fi
     _envlog="${TMPDIR:-/tmp}/datacore-env.$$.log"
     DATACORE_HOME="$DATA_HOME" DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 \
@@ -764,9 +765,12 @@ WS_COPIES
   fi
   # <<< worker-project-map
 
-  # Persist the bundle's project on macOS without writing a Compose override.
+  # Keep the saved project when opening an existing bundle on Colima.
   if [ "$PLATFORM_OS" = macos ]; then
-    grep -q '^DATACORE_LOCAL_COMPOSE_PROJECT=' .env || printf 'DATACORE_LOCAL_COMPOSE_PROJECT=%s\n' "$COMPOSE_PROJECT" >> .env
+    _saved_project=$(read_colima_bundle_project "$BUNDLE_DIR") || exit 1
+    COMPOSE_PROJECT=${_saved_project:-$COMPOSE_PROJECT}
+    grep -Eq '^(export )?COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
+    export_colima_project "$COMPOSE_PROJECT"
   else
     grep -q '^COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
   fi
@@ -780,19 +784,44 @@ prepare_upgrade_guard() {
   UPDATE_DOCKER=$(command -v docker) || die "Could not locate Docker for the update."
   UPDATE_DOCKER_COMPOSE=$(command -v docker-compose || true)
   UPDATE_CANDIDATE="$BUNDLE_DIR"
-  export UPDATE_DOCKER UPDATE_DOCKER_COMPOSE UPDATE_CANDIDATE INSTALL_ROOT RECOVERY_LIB UPDATE_STATE PLATFORM_OS COLIMA_LIB
   mkdir "$TMP/update-bin"
+  # A bundle can filter its Docker child's environment. Keep the update
+  # guard's inputs beside its executable in the installer's private temp dir.
+  printf '%s\n' "$UPDATE_DOCKER" "$UPDATE_DOCKER_COMPOSE" "$UPDATE_CANDIDATE" \
+    "$INSTALL_ROOT" "$RECOVERY_LIB" "$UPDATE_STATE" "$PLATFORM_OS" "$COLIMA_LIB" \
+    "${CONFIRM_NO_DOCKER_DESKTOP_STACK:-0}" "$COMPOSE_PROJECT" "${DOCKER_HOST:-}" "${DOCKER_CONTEXT:-}" \
+    > "$TMP/update-bin/config"
   cat > "$TMP/update-bin/docker" <<'GUARD'
 #!/bin/sh
 set -eu
 
 die() { printf '%s\n' "$@" >&2; exit 1; }
 
+{
+  IFS= read -r UPDATE_DOCKER &&
+  IFS= read -r UPDATE_DOCKER_COMPOSE &&
+  IFS= read -r UPDATE_CANDIDATE &&
+  IFS= read -r INSTALL_ROOT &&
+  IFS= read -r RECOVERY_LIB &&
+  IFS= read -r UPDATE_STATE &&
+  IFS= read -r PLATFORM_OS &&
+  IFS= read -r COLIMA_LIB &&
+  IFS= read -r CONFIRM_NO_DOCKER_DESKTOP_STACK &&
+  IFS= read -r UPDATE_PROJECT &&
+  IFS= read -r UPDATE_HOST &&
+  IFS= read -r UPDATE_CONTEXT
+} < "$(dirname "$0")/config" || die 'Could not read the Docker update guard configuration.'
+
+# Runtime checks can call the real CLI without entering this guard again.
+docker() { "$UPDATE_DOCKER" "$@"; }
 if [ "$PLATFORM_OS" = macos ]; then
   . "$COLIMA_LIB"
-  # Runtime checks can call the real CLI without entering this guard again.
-  docker() { "$UPDATE_DOCKER" "$@"; }
+  export_colima_project "$UPDATE_PROJECT"
   require_colima_runtime
+else
+  unset DOCKER_HOST DOCKER_CONTEXT
+  if [ -n "$UPDATE_HOST" ]; then DOCKER_HOST=$UPDATE_HOST; export DOCKER_HOST; fi
+  if [ -n "$UPDATE_CONTEXT" ]; then DOCKER_CONTEXT=$UPDATE_CONTEXT; export DOCKER_CONTEXT; fi
 fi
 
 guard_start() {

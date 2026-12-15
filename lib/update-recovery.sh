@@ -106,6 +106,7 @@ activate_update_runtime() {
     [ -f "$COLIMA_LIB" ] || die "[update_recovery_unavailable] The Colima helper is missing. Re-run the installer to restore it."
     . "$COLIMA_LIB"
     prepare_colima_update_targets
+    export_colima_project "$COMPOSE_PROJECT"
     case "${UPDATE_PHASE:-}" in
       candidate-launching|candidate-ready|restoring) ;;
       *) require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1 ;;
