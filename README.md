@@ -75,7 +75,7 @@ installer already generated. Use the same `install_root` you updated.
 cd -P "$install_root/current" &&
   python3 -I "$install_root/bin/lib/install-desktop-entry.py" \
     "$HOME/Library/Application Support/Claude/claude_desktop_config.json" \
-    generated/claude-desktop.mcp.json
+    generated/claude-desktop.mcp.json 2>/dev/null
 ```
 
 Restart Claude Desktop after the merge succeeds.

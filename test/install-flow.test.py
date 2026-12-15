@@ -399,24 +399,57 @@ register_clients
     def test_desktop_merge_failure_reports_promotion_and_recognized_diagnostics(self):
         bundle, config, _, _ = self.prepare_desktop_merge()
         for content, diagnostic in (
+            (b'["fixture-config-value"]', "claude_desktop_config.json is not a JSON object"),
             (b'{"mcpServers": "fixture-config-value"}',
              'claude_desktop_config.json has a non-object "mcpServers"'),
             (b'{"mcpServers": {"test": {"env": {"TOKEN": "fixture-config-value\xff"}}}}',
-             "could not read claude_desktop_config.json: invalid text encoding"),
-            (b'{"mcpServers":\n}', "could not read claude_desktop_config.json: invalid JSON at line 2, column 1"),
+             "could not read claude_desktop_config.json"),
+            (b'{"mcpServers":\n}', "could not read claude_desktop_config.json"),
         ):
             with self.subTest(diagnostic=diagnostic):
                 config.write_bytes(content)
                 result = self.run_desktop_registration()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(diagnostic, result.stderr)
+                self.assertIn(f"\n{diagnostic}\n", result.stderr)
                 self.assertIn("Datacore 0.1.96 was promoted.", result.stderr)
                 self.assertNotIn(diagnostic, result.stdout)
                 self.assertNotIn("fixture-", result.stdout + result.stderr)
                 self.assertEqual((self.home / "install" / "current").resolve(), bundle.resolve())
                 self.assertEqual(config.read_bytes(), content)
 
-    def test_unexpected_desktop_merge_failures_hide_paths_and_env_values(self):
+    def test_desktop_merge_exit_codes_select_fixed_messages(self):
+        _, _, _, helper = self.prepare_desktop_merge()
+        messages = {
+            0: "registered with Claude Desktop",
+            10: "the generated Claude Desktop entry named no server; skipped",
+            11: "The Claude Desktop merge helper received incorrect arguments.",
+            12: "could not read the generated Claude Desktop entry",
+            13: "could not read claude_desktop_config.json",
+            14: "claude_desktop_config.json is not a JSON object",
+            15: 'claude_desktop_config.json has a non-object "mcpServers"',
+            16: "could not rewrite claude_desktop_config.json",
+            17: "wrote claude_desktop_config.json but could not read it back",
+            18: 'claude_desktop_config.json has no "mcpServers" object after writing',
+            19: "the generated entry does not match the saved Claude Desktop config",
+            20: "an existing MCP server is missing from the saved Claude Desktop config",
+        }
+        for code, message in messages.items():
+            with self.subTest(code=code):
+                helper.write_text("import sys\n"
+                                  "sys.stderr.buffer.write(b'unexpected helper output\\0')\n"
+                                  f"raise SystemExit({code})\n")
+                result = self.run_desktop_registration()
+                if code in (0, 10):
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn(message, result.stdout)
+                    self.assertEqual(result.stderr, "")
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"\n{message}\n", result.stderr)
+                self.assertNotIn("unexpected helper output", result.stdout + result.stderr)
+                self.assertNotIn("null byte", result.stderr)
+
+    def test_unexpected_desktop_merge_exit_codes_hide_paths_and_env_values(self):
         _, config, _, helper = self.prepare_desktop_merge()
         config.write_text("{}")
         helper.unlink()
@@ -425,20 +458,28 @@ register_clients
             "python exception": """import os, sys
 raise RuntimeError(f"{sys.argv[1]} {os.environ['CLAUDE_CODE_TOKEN']}")
 """,
-            "unexpected merge diagnostic": """import os, sys
-print(f"could not read claude_desktop_config.json: invalid JSON at line 1, column 1 "
-      f"{os.environ['DATACORE_INSTALL_ROOT']} {os.environ['CLAUDE_CODE_TOKEN']}", file=sys.stderr)
+            "unknown code without output": "raise SystemExit(37)\n",
+            "NUL in a former diagnostic": """import sys
+sys.stderr.buffer.write(b'claude_desktop_config.json is not a JSON\\0 object\\n')
+raise SystemExit(3)
+""",
+            "arbitrary stderr and stdout": """import os, sys
+details = f"arbitrary helper output: {sys.argv[0]} {os.environ['CLAUDE_CODE_TOKEN']}"
+print(details, file=sys.stderr)
+print(details)
 raise SystemExit(3)
 """,
         }
+        generic = "The Claude Desktop merge helper failed unexpectedly."
         for label, helper_source in failures.items():
             with self.subTest(label=label):
                 if helper_source is not None:
                     helper.write_text(helper_source)
                 result = self.run_desktop_registration()
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("The Claude Desktop merge helper failed unexpectedly.", result.stderr)
-                for forbidden in (str(self.home), "fixture-registration-token", "Traceback", "invalid JSON"):
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"\n\n{generic}\nSet install_root", result.stderr)
+                for forbidden in (str(self.home), str(REPO), "fixture-registration-token", "Traceback",
+                                  "arbitrary helper output", "null byte", "\0", "is not a JSON"):
                     self.assertFalse(forbidden in result.stdout or forbidden in result.stderr,
                                      "unexpected Python output reached the terminal")
 
@@ -454,7 +495,7 @@ raise SystemExit(3)
             'cd -P "$install_root/current" &&',
             'python3 -I "$install_root/bin/lib/install-desktop-entry.py" '
             '"$HOME/Library/Application Support/Claude/claude_desktop_config.json" '
-            "generated/claude-desktop.mcp.json",
+            "generated/claude-desktop.mcp.json 2>/dev/null",
         ])
 
         existing = {"other": {"command": "other", "env": {"TOKEN": "fixture-config-value"}}}
