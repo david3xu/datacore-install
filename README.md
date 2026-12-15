@@ -8,7 +8,7 @@ This repository holds the installer and documentation. **It contains no Datacore
 ## Install
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.95/install.sh &&
+curl -fsSLO https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh &&
 sh install.sh
 ```
 
@@ -24,8 +24,59 @@ acceptance explicitly before piping the installer:
 
 ```bash
 export DATACORE_ACCEPT_EULA=1
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.95/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh | sh
 ```
+
+## Upgrade from 0.1.95
+
+1. Set `install_root` to the absolute path of the install you are updating
+   (`$HOME/.datacore` for the default install). Run
+   `DATACORE_INSTALL_ROOT="$install_root" datacore backup` and confirm it
+   succeeds. The 0.1.95 archive omits Coordinator configuration. While
+   `current` still points to 0.1.95, print only the data directory setting
+   from the bundle's `.env` with
+   `grep '^DATACORE_HOME=' "$install_root/current/.env"`. Save a private copy
+   of `coordinator/` under the directory shown, including `executors.json`
+   and `dispatch-filter.json`. Also save the bundle's `generated/coordinator.env`.
+2. On macOS, enter the 0.1.95 bundle with `cd -P "$install_root/current"`.
+   Run `./stop-host-worker-bridge.sh` and confirm the bridge listener has
+   stopped before updating.
+3. Once the public installer points to `v0.1.96`, run
+   `DATACORE_INSTALL_ROOT="$install_root" datacore update`.
+4. After 0.1.96 is running, enter `current` under the same root you updated
+   with `cd -P "$install_root/current"`. Run
+   `./datacore dispatch status` to see `held (<reason>)`. When ready to resume
+   dispatch for a project, run `./datacore dispatch release --only-project <id>`
+   there.
+
+If the startup step fails during the update, the installer automatically rolls
+back to 0.1.95. Dispatch stays held, with saved scope and VM-only
+exclusions preserved. On macOS, the 0.1.95 bridge stays stopped. If you return
+to 0.1.95 and need the bridge, run `./start-host-worker-bridge.sh` from that
+bundle.
+
+If the Claude Desktop config merge fails, `datacore update` exits with an
+error. It confirms that it promoted 0.1.96 and prints a recognized merge
+diagnostic or a generic message if the merge helper failed unexpectedly.
+The new version stays running with dispatch held. Fix the reported problem
+and [retry Claude Desktop registration](#retry-claude-desktop-registration).
+
+In 0.1.96, durable receipts record when each worker run launches and ends
+(R-2, #95), and Runtime authorizes each worker launch once (B-2c, #98).
+Verdicts can include reported check results (R-3a, #99). See the
+[v0.1.96 release notes](RELEASES/v0.1.96.md) for the full list of changes.
+
+### Retry Claude Desktop registration
+
+After fixing the reported error, set `install_root` to the absolute path of
+the install you updated and run its retry command.
+
+```sh
+"$install_root/bin/retry-claude-desktop-registration"
+```
+
+The command uses the current bundle's generated snippet and reports the
+result from the helper's exit code. Restart Claude Desktop after the merge succeeds.
 
 ## What you need first
 
@@ -76,7 +127,7 @@ Nothing is hand-edited. You will not be asked to open a file in an editor.
 ## After installing
 
 ```
-✓ Datacore 0.1.95 is running
+✓ Datacore 0.1.96 is running
 
   Runtime    http://127.0.0.1:43123
   MCP        Claude Code
@@ -151,7 +202,7 @@ written and the install says so (`MCP  not registered`). Re-run the installer �
 reuses the installed bundle and registers every AI client it now finds:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.95/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh | sh
 ```
 
 Then restart the client and ask it *"what tasks do I have?"*. If it answers, the client connection
@@ -330,7 +381,7 @@ act on the right stack.
 | `datacore worker add <name>` | enable a worker CLI, family, or one exact model |
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
-| `datacore update` | fetch the latest release and upgrade in place, rolling back on failure |
+| `datacore update` | fetch the latest release and upgrade in place, with automatic rollback on startup failure |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 
 ## Giving Datacore model access

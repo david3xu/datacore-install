@@ -2,6 +2,7 @@
 """Exercise installer and CI failure paths without Docker, network, or launchd."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import pty
@@ -10,6 +11,7 @@ import shlex
 import subprocess
 import tarfile
 import tempfile
+from textwrap import dedent
 import unittest
 
 
@@ -354,6 +356,210 @@ start_stack
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.home / "calls").read_text().splitlines(), ["callback"])
 
+    def prepare_desktop_merge(self, *, version="0.1.96", symlink_versions=False):
+        root = self.home / "install"
+        if symlink_versions:
+            versions = self.home / "relocated bundles" / "versions"
+            versions.mkdir(parents=True)
+            root.mkdir()
+            (root / "versions").symlink_to(versions, target_is_directory=True)
+        bundle = root / "versions" / f"datacore-local-edition-{version}"
+        previous = bundle.with_name("datacore-local-edition-previous")
+        previous.mkdir(parents=True)
+        generated = bundle / "generated"
+        generated.mkdir(parents=True)
+        current = root / "current"
+        current.symlink_to(previous, target_is_directory=True)
+
+        (generated / "client-tokens.env").write_text("CLAUDE_CODE_TOKEN=fixture-registration-token\n")
+        entry = {"command": "datacore", "env": {"TOKEN": "fixture-snippet-token"}}
+        (generated / "claude-desktop.mcp.json").write_text(json.dumps({"mcpServers": {"datacore": entry}}))
+        writer = bundle / "write-claude-desktop-config.sh"
+        writer.write_text("#!/bin/sh\nexit 0\n")
+        writer.chmod(0o755)
+
+        config = self.home / "Library/Application Support/Claude/claude_desktop_config.json"
+        config.parent.mkdir(parents=True)
+        helper = root / "bin" / "lib" / "install-desktop-entry.py"
+        helper.parent.mkdir(parents=True)
+        helper.write_bytes((REPO / "lib" / helper.name).read_bytes())
+        return bundle, config, entry, helper
+
+    def run_desktop_registration(self, setup="write_desktop_registration_command"):
+        return shell(self.installer_with_local_bundle() + "\n" + setup + """
+export DATACORE_INSTALL_ROOT
+BUNDLE_DIR="$INSTALL_ROOT/versions/datacore-local-edition-${VERSION#v}"
+RUNTIME_URL=http://runtime.invalid
+ensure_front_door_identity() { :; }
+mcp_bundle_works() { :; }
+claude() { return 1; }
+point_current_at "$BUNDLE_DIR"
+register_clients
+""", self.home)
+
+    def test_desktop_merge_failure_reports_promotion_and_recognized_diagnostics(self):
+        bundle, config, _, _ = self.prepare_desktop_merge()
+        for content, diagnostic in (
+            (b'["fixture-config-value"]', "claude_desktop_config.json is not a JSON object"),
+            (b'{"mcpServers": "fixture-config-value"}',
+             'claude_desktop_config.json has a non-object "mcpServers"'),
+            (b'{"mcpServers": {"test": {"env": {"TOKEN": "fixture-config-value\xff"}}}}',
+             "The Claude Desktop merge helper could not read or write a required file."),
+            (b'{"mcpServers":\n}', "The Claude Desktop merge helper could not read or write a required file."),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                config.write_bytes(content)
+                result = self.run_desktop_registration()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"\n{diagnostic}\n", result.stderr)
+                self.assertIn("Datacore 0.1.96 was promoted.", result.stderr)
+                self.assertNotIn(diagnostic, result.stdout)
+                self.assertNotIn("fixture-", result.stdout + result.stderr)
+                self.assertEqual((self.home / "install" / "current").resolve(), bundle.resolve())
+                self.assertEqual(config.read_bytes(), content)
+
+    def test_v0195_desktop_helper_exit_one_skips_registration(self):
+        bundle, config, _, helper = self.prepare_desktop_merge(version="0.1.95")
+        (bundle / "generated" / "claude-desktop.mcp.json").write_text('{"mcpServers":{}}')
+        config.write_text('{"theme":"dark"}')
+        release = self.home / "release"
+        release.mkdir()
+        # This fixture preserves the v0.1.95 helper's status for an empty snippet.
+        (release / helper.name).write_text(
+            "import json, sys\n"
+            "with open(sys.argv[2]) as snippet:\n"
+            "    assert not json.load(snippet)['mcpServers']\n"
+            "raise SystemExit(1)\n"
+        )
+        for name in ("datacore", "worker.sh"):
+            (release / name).write_text("#!/bin/sh\nexit 0\n")
+        (release / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n"
+            for asset in release.iterdir()
+        ))
+        result = self.run_desktop_registration("""
+VERSION=v0.1.95
+SELF_DIR=
+SUMS_FILE="$HOME/release/SHA256SUMS"
+fetch() {
+  case "$1" in
+    */download/v0.1.95/*) cp "$HOME/release/${1##*/}" "$2" ;;
+    *) return 1 ;;
+  esac
+}
+install_command
+""")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("the generated Claude Desktop entry named no server; skipped", result.stdout)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(config.read_text(), '{"theme":"dark"}')
+        self.assertEqual((self.home / "install" / "current").resolve(), bundle.resolve())
+
+    def desktop_retry_command(self, output):
+        command = '  "$install_root/bin/retry-claude-desktop-registration"'
+        self.assertIn(command, output.splitlines())
+        return 'install_root="$HOME/install"\n' + command.strip()
+
+    def test_desktop_merge_exit_codes_select_fixed_messages(self):
+        _, _, _, helper = self.prepare_desktop_merge()
+        helper.write_text("raise SystemExit(37)\n")
+        retry = self.desktop_retry_command(self.run_desktop_registration().stderr)
+        messages = {
+            0: "registered with Claude Desktop",
+            1: "the generated Claude Desktop entry named no server; skipped",
+            2: "The Claude Desktop merge helper received incorrect arguments.",
+            3: "The Claude Desktop merge helper could not read or write a required file.",
+            14: "claude_desktop_config.json is not a JSON object",
+            15: 'claude_desktop_config.json has a non-object "mcpServers"',
+            18: 'claude_desktop_config.json has no "mcpServers" object after writing',
+            19: "the generated entry does not match the saved Claude Desktop config",
+            20: "an existing MCP server is missing from the saved Claude Desktop config",
+            37: "The Claude Desktop merge helper failed unexpectedly.",
+        }
+        for code, message in messages.items():
+            with self.subTest(code=code):
+                helper.write_text("import sys\n"
+                                  "sys.stdout.buffer.write(b'unexpected helper stdout\\0')\n"
+                                  "sys.stderr.buffer.write(b'unexpected helper stderr\\0')\n"
+                                  f"raise SystemExit({code})\n")
+                result = self.run_desktop_registration()
+                retried = shell(retry, self.home)
+                if code in (0, 1):
+                    self.assertEqual(result.returncode, 0)
+                    self.assertIn(message, result.stdout)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual((retried.returncode, retried.stdout, retried.stderr), (0, message + "\n", ""))
+                else:
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"\n{message}\n", result.stderr)
+                    self.assertEqual((retried.returncode, retried.stdout, retried.stderr), (code, "", message + "\n"))
+                for forbidden in ("unexpected helper stdout", "unexpected helper stderr", "\0", "null byte"):
+                    self.assertNotIn(forbidden, result.stdout + result.stderr)
+
+    def test_unexpected_desktop_merge_exit_codes_hide_paths_and_env_values(self):
+        _, config, _, helper = self.prepare_desktop_merge()
+        config.write_text("{}")
+        helper.unlink()
+        failures = {
+            "missing helper": None,
+            "python exception": """import os, sys, traceback
+try:
+    raise RuntimeError(f"{sys.argv[1]} {os.environ['CLAUDE_CODE_TOKEN']}")
+except RuntimeError:
+    traceback.print_exc()
+    raise SystemExit(37)
+""",
+            "unknown code without output": "raise SystemExit(37)\n",
+            "NUL in a former diagnostic": """import sys
+sys.stderr.buffer.write(b'claude_desktop_config.json is not a JSON\\0 object\\n')
+raise SystemExit(37)
+""",
+            "arbitrary stderr and stdout": """import os, sys
+details = f"arbitrary helper output: {sys.argv[0]} {os.environ['CLAUDE_CODE_TOKEN']}"
+print(details, file=sys.stderr)
+print(details)
+raise SystemExit(37)
+""",
+        }
+        generic = "The Claude Desktop merge helper failed unexpectedly."
+        for label, helper_source in failures.items():
+            with self.subTest(label=label):
+                if helper_source is not None:
+                    helper.write_text(helper_source)
+                result = self.run_desktop_registration()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"\n\n{generic}\nSet install_root", result.stderr)
+                for forbidden in (str(self.home), str(REPO), "fixture-registration-token", "Traceback",
+                                  "arbitrary helper output", "null byte", "\0", "is not a JSON"):
+                    self.assertFalse(forbidden in result.stdout or forbidden in result.stderr,
+                                     "unexpected Python output reached the terminal")
+
+    def test_desktop_merge_retry_uses_install_root_with_symlinked_versions(self):
+        bundle, config, entry, helper = self.prepare_desktop_merge(symlink_versions=True)
+        self.assertNotEqual(bundle.resolve().parents[1] / "bin" / "lib" / helper.name, helper)
+        config.write_text('{"mcpServers": null}')
+        result = self.run_desktop_registration()
+        self.assertNotEqual(result.returncode, 0)
+        retry = self.desktop_retry_command(result.stderr)
+        self.assertIn(f"\n{retry.splitlines()[-1]}\n", (REPO / "README.md").read_text())
+
+        existing = {"other": {"command": "other", "env": {"TOKEN": "fixture-config-value"}}}
+        config.write_text(json.dumps({"mcpServers": existing}))
+        result = shell(retry, self.home)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(config.read_text()), {"mcpServers": {**existing, "datacore": entry}})
+
+    def test_workflow_checks_desktop_merger_exit_codes(self):
+        step = re.search(
+            r"^      - name: The Claude Desktop merger keeps its contract\n"
+            r"        run: \|\n((?: {10}.*\n|\n)+)",
+            WORKFLOW, re.M,
+        )
+        self.assertIsNotNone(step)
+        result = shell(dedent(step.group(1)), self.home)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Merger exit codes verified", result.stdout)
+
     def test_mac_detection_reaches_login_helper_without_real_launchctl(self):
         bundle = self.home / "bundle"
         bundle.mkdir()
@@ -598,6 +804,7 @@ start_stack
             + function("step") + "\n"
             + function("sha256_of") + "\n"
             + fetch_func + "\n"
+            + function("write_desktop_registration_command") + "\n"
             + function("install_command") + "\n"
             + "BIN_DIR=$HOME/bin\n"
             + "RELEASE_BASE=https://github.com/david3xu/datacore-install/releases\n"

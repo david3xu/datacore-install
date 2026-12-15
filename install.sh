@@ -25,7 +25,7 @@ set -eu
 # software, and nothing recorded which. An installer fetched at a tag now installs the
 # bundle from that same tag, so a command that worked once works the same way forever.
 # Release tooling rewrites this line; `latest` remains available on request.
-PINNED_RELEASE="v0.1.95"
+PINNED_RELEASE="v0.1.96"
 VERSION="${DATACORE_VERSION:-$PINNED_RELEASE}"
 RELEASE_BASE="${DATACORE_RELEASE_BASE:-https://github.com/david3xu/datacore-install/releases}"
 INSTALL_ROOT="${DATACORE_INSTALL_ROOT:-$HOME/.datacore}"
@@ -909,6 +909,48 @@ ensure_front_door_identity() {
   fi
 }
 
+# Write the command from this installer so it also works with older release assets.
+write_desktop_registration_command() {
+  cat > "$BIN_DIR/retry-claude-desktop-registration" <<'DESKTOP_REGISTRATION'
+#!/bin/sh
+set -eu
+
+install_root=$(CDPATH='' cd -L "$(dirname "$0")/.." && pwd)
+helper="$install_root/bin/lib/install-desktop-entry.py"
+# The installer passes the bundle it just staged. A manual retry uses current.
+bundle=${1:-"$install_root/current"}
+config="$HOME/Library/Application Support/Claude/claude_desktop_config.json"
+
+status=0
+if [ -f "$helper" ]; then
+  python3 -I "$helper" "$config" "$bundle/generated/claude-desktop.mcp.json" >/dev/null 2>&1 || status=$?
+else
+  status=127
+fi
+
+# Keep these codes in sync with lib/install-desktop-entry.py.
+case "$status" in
+  0) printf '%s\n' 'registered with Claude Desktop'; exit 0 ;;
+  1)
+    printf '%s\n' 'the generated Claude Desktop entry named no server; skipped'
+    if [ "$#" -eq 0 ]; then exit 0; fi
+    exit 1
+    ;;
+  2) diagnostic='The Claude Desktop merge helper received incorrect arguments.' ;;
+  3) diagnostic='The Claude Desktop merge helper could not read or write a required file.' ;;
+  14) diagnostic='claude_desktop_config.json is not a JSON object' ;;
+  15) diagnostic='claude_desktop_config.json has a non-object "mcpServers"' ;;
+  18) diagnostic='claude_desktop_config.json has no "mcpServers" object after writing' ;;
+  19) diagnostic='the generated entry does not match the saved Claude Desktop config' ;;
+  20) diagnostic='an existing MCP server is missing from the saved Claude Desktop config' ;;
+  *) diagnostic='The Claude Desktop merge helper failed unexpectedly.' ;;
+esac
+printf '%s\n' "$diagnostic" >&2
+exit "$status"
+DESKTOP_REGISTRATION
+  chmod +x "$BIN_DIR/retry-claude-desktop-registration"
+}
+
 register_clients() {
   if [ "${DATACORE_SKIP_CLIENT_REGISTRATION:-0}" = 1 ]; then
     info "skipping client registration (DATACORE_SKIP_CLIENT_REGISTRATION)"
@@ -992,15 +1034,23 @@ register_clients() {
     elif ! command -v python3 >/dev/null 2>&1; then
       info "python3 not available; merge $_dsnip into $_dcfg yourself"
     else
-      _dmerr=$(python3 "$BIN_DIR/lib/install-desktop-entry.py" "$_dcfg" "$_dsnip" 2>&1)
-      case $? in
-        0) ok "registered with Claude Desktop"
-           REGISTERED="${REGISTERED:+$REGISTERED, }Claude Desktop" ;;
-        1) info "the generated Claude Desktop entry named no server; skipped" ;;
-        *) info "could not register with Claude Desktop"
-           [ -n "$_dmerr" ] && say "    $_dmerr"
-           say "    Merge it yourself: $_dsnip -> $_dcfg" ;;
-      esac
+      _dmexit=0
+      _dmmessage=$("$BIN_DIR/retry-claude-desktop-registration" "$BUNDLE_DIR" 2>&1) || _dmexit=$?
+      if [ "$_dmexit" -eq 0 ]; then
+        ok "$_dmmessage"
+        REGISTERED="${REGISTERED:+$REGISTERED, }Claude Desktop"
+      elif [ "$_dmexit" -eq 1 ]; then
+        info "$_dmmessage"
+      else
+        _dmstatus="Claude Desktop registration failed."
+        if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
+          _dmversion=${BUNDLE_DIR##*/}
+          _dmstatus="Datacore ${_dmversion#datacore-local-edition-} was promoted. $_dmstatus"
+        fi
+        die "$_dmstatus" "$_dmmessage" \
+          'Set install_root to the absolute path of the install you updated, then run this command.' \
+          '  "$install_root/bin/retry-claude-desktop-registration"'
+      fi
     fi
   fi
 }
@@ -1060,6 +1110,7 @@ install_command() {
     _downloaded=1
   done
   chmod +x "$BIN_DIR/datacore"
+  write_desktop_registration_command
 
   if [ "$_downloaded" = 1 ]; then info "downloaded the datacore command from the release"; fi
   [ -x "$BIN_DIR/datacore" ] || die "The datacore command did not land at $BIN_DIR/datacore." \

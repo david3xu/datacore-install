@@ -10,27 +10,32 @@ is the one the snippet names, the rewrite is atomic -- a sibling temp file renam
 original, never a truncate-then-write -- and an existing entry is replaced rather than merged
 field-by-field, because a stale entry from an older install must not keep half its old wiring.
 
-Exit codes form a contract with the caller (install.sh):
-  0  the entry is now present and matches the snippet
-  1  nothing to do: the snippet names no server (file untouched)
-  2  wrong usage
-  3  the config or the snippet could not be read, or the config could not be rewritten
+Exit codes form a contract with install.sh, which supplies the operator messages.
 """
+from contextlib import suppress
 import json
 import os
 import sys
 import tempfile
 
-MERGED, NOTHING, USAGE, ERROR = 0, 1, 2, 3
+# Preserve the 0–3 contract used by older releases. Specific diagnostics start at 10.
+MERGED = 0
+NOTHING = 1
+USAGE = 2
+IO_FAILED = 3
+CONFIG_NOT_OBJECT = 14
+SERVERS_NOT_OBJECT = 15
+SAVED_SERVERS_NOT_OBJECT = 18
+SAVED_ENTRY_MISMATCH = 19
+SAVED_SERVER_MISSING = 20
 
 
 def main(config_path: str, snippet_path: str) -> int:
     try:
         with open(snippet_path) as handle:
             snippet = json.load(handle)
-    except (OSError, ValueError) as exc:
-        print(f"could not read {snippet_path}: {exc}", file=sys.stderr)
-        return ERROR
+    except (OSError, ValueError, RecursionError):
+        return IO_FAILED
 
     incoming = snippet.get("mcpServers") if isinstance(snippet, dict) else None
     if not isinstance(incoming, dict) or not incoming:
@@ -43,17 +48,14 @@ def main(config_path: str, snippet_path: str) -> int:
         try:
             with open(config_path) as handle:
                 config = json.load(handle)
-        except (OSError, ValueError) as exc:
-            print(f"could not read {config_path}: {exc}", file=sys.stderr)
-            return ERROR
+        except (OSError, ValueError, RecursionError):
+            return IO_FAILED
         if not isinstance(config, dict):
-            print(f"{config_path} is not a JSON object", file=sys.stderr)
-            return ERROR
+            return CONFIG_NOT_OBJECT
 
     servers = config.setdefault("mcpServers", {})
     if not isinstance(servers, dict):
-        print(f'{config_path} has a non-object "mcpServers"', file=sys.stderr)
-        return ERROR
+        return SERVERS_NOT_OBJECT
 
     before = set(servers)
     for name, entry in incoming.items():
@@ -71,35 +73,31 @@ def main(config_path: str, snippet_path: str) -> int:
             os.fsync(handle.fileno())
         os.chmod(tmp_path, mode)
         os.replace(tmp_path, config_path)
-    except OSError as exc:
-        if tmp_path and os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        print(f"could not rewrite {config_path}: {exc}", file=sys.stderr)
-        return ERROR
+    except (OSError, ValueError, RecursionError):
+        if tmp_path:
+            with suppress(OSError):
+                os.unlink(tmp_path)
+        return IO_FAILED
 
     # Read it back. Reporting a merge that is not in the file is the failure this whole change
     # exists to stop.
     try:
         with open(config_path) as handle:
             written = json.load(handle)
-    except (OSError, ValueError) as exc:
-        print(f"wrote {config_path} but could not read it back: {exc}", file=sys.stderr)
-        return ERROR
-    final = written.get("mcpServers", {})
+    except (OSError, ValueError, RecursionError):
+        return IO_FAILED
+    final = written.get("mcpServers") if isinstance(written, dict) else None
+    if not isinstance(final, dict):
+        return SAVED_SERVERS_NOT_OBJECT
     for name, entry in incoming.items():
         if final.get(name) != entry:
-            print(f'"{name}" is not present as written in {config_path}', file=sys.stderr)
-            return ERROR
-    lost = before - set(final)
-    if lost:
-        print(f"these MCP servers were lost: {', '.join(sorted(lost))}", file=sys.stderr)
-        return ERROR
+            return SAVED_ENTRY_MISMATCH
+    if before - final.keys():
+        return SAVED_SERVER_MISSING
     return MERGED
 
 
 if __name__ == "__main__":
     if len(sys.argv) != 3:
-        print("usage: install-desktop-entry.py <claude_desktop_config.json> <snippet.json>",
-              file=sys.stderr)
         raise SystemExit(USAGE)
     raise SystemExit(main(sys.argv[1], sys.argv[2]))
