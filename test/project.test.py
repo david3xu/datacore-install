@@ -54,6 +54,9 @@ class ProjectWorktreeGitCheckTests(unittest.TestCase):
             "HOME": str(self.root),
             "TMPDIR": str(self.root),
             "DATACORE_INSTALL_ROOT": str(self.install),
+            # Plain fixtures must stay outside Git discovery of the checkout
+            # when TMPDIR itself lives in a repository.
+            "GIT_CEILING_DIRECTORIES": str(self.root),
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
         }
 

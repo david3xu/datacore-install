@@ -42,10 +42,20 @@ class MakeReleaseGuardTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(prefix="datacore-make-release-test-")
         self.temp_dir = Path(self.tmp.name)
         self.repo_copy = self.temp_dir / "repo"
+        # A caller may set TMPDIR inside the checkout, including via a symlink.
+        # Its disposable build outputs must stay out of the release fixture.
+        scratch = self.temp_dir.resolve()
+        ignore_artifacts = shutil.ignore_patterns(".git", "dist", ".tmp-worker", "__pycache__", "*.pyc")
+
+        def ignore_checkout_outputs(directory, names):
+            return ignore_artifacts(directory, names) | {
+                name for name in names if (Path(directory) / name).resolve() == scratch
+            }
+
         shutil.copytree(
             REPO,
             self.repo_copy,
-            ignore=shutil.ignore_patterns(".git", "dist", "__pycache__", "*.pyc"),
+            ignore=ignore_checkout_outputs,
         )
         installer = (self.repo_copy / "install.sh").read_text()
         pin = next(line for line in installer.splitlines() if line.startswith('PINNED_RELEASE="'))

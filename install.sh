@@ -25,10 +25,11 @@ set -eu
 # software, and nothing recorded which. An installer fetched at a tag now installs the
 # bundle from that same tag, so a command that worked once works the same way forever.
 # Release tooling rewrites this line; `latest` remains available on request.
-PINNED_RELEASE="v0.1.96"
+PINNED_RELEASE="v0.1.97"
 VERSION="${DATACORE_VERSION:-$PINNED_RELEASE}"
 RELEASE_BASE="${DATACORE_RELEASE_BASE:-https://github.com/david3xu/datacore-install/releases}"
 INSTALL_ROOT="${DATACORE_INSTALL_ROOT:-$HOME/.datacore}"
+case "$INSTALL_ROOT" in /*) ;; *) INSTALL_ROOT="$PWD/$INSTALL_ROOT" ;; esac
 # Data lives under the install root by default, not in a fixed $HOME/.datacore-local. That shared
 # path is what both the bundle's generator and this installer used to default to, so a second
 # install silently adopted the first one's database. Set DATACORE_HOME explicitly to point a new
@@ -57,7 +58,7 @@ compose_project_for_root() {
 }
 COMPOSE_PROJECT="${DATACORE_COMPOSE_PROJECT:-}"
 if [ -z "$COMPOSE_PROJECT" ] && [ -f "$INSTALL_ROOT/current/.env" ]; then
-  COMPOSE_PROJECT=$(grep '^COMPOSE_PROJECT_NAME=' "$INSTALL_ROOT/current/.env" 2>/dev/null \
+  COMPOSE_PROJECT=$(grep -E '^(DATACORE_LOCAL_COMPOSE_PROJECT|COMPOSE_PROJECT_NAME)=' "$INSTALL_ROOT/current/.env" 2>/dev/null \
                     | head -1 | cut -d= -f2- || true)
 fi
 [ -n "$COMPOSE_PROJECT" ] || COMPOSE_PROJECT=$(compose_project_for_root "$INSTALL_ROOT")
@@ -65,6 +66,7 @@ fi
 # before any of them run, not only when .env is written.
 DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
 BIN_DIR="$INSTALL_ROOT/bin"
+COLIMA_LIB="$BIN_DIR/lib/colima.sh"
 
 # The bundle's own scripts run on bun, so a machine with only Docker cannot start Datacore.
 # The installer provisions a private copy rather than asking the user to install a toolchain.
@@ -80,6 +82,15 @@ SELF_DIR=""
 BUNDLE_DIR=""
 SUMS_FILE=""
 PREVIOUS_DIR=""
+PRE_UPDATE_BACKUP=""
+BACKUP_DIGEST=""
+UPDATE_STATE="$INSTALL_ROOT/.pre-update-backup"
+INSTALL_LOCK=""
+INSTALL_TMP_CREATED=0
+CLI_STAGE=""
+UPDATE_ACTIVE=0
+UPDATE_RETRY_FLOOR=""
+SNAPSHOT_IMAGE=""
 TARGET_SUPPORTS_STARTUP_GATE=0
 WORKERS_SUMMARY="left as generated"
 CURL_RETRY_CHECKED=""
@@ -112,49 +123,7 @@ detect_platform() {
   ok "$PLATFORM_OS/$PLATFORM_ARCH"
 }
 
-# ---------------------------------------------------------------- 2. container runtime
-
-docker_install_hint() {
-  if [ "$PLATFORM_OS" = macos ]; then
-    printf 'Install one of these, then run this installer again:\n\n  brew install colima docker && colima start\n\nor install Docker Desktop from https://docker.com/products/docker-desktop\n'
-  else
-    printf 'Install Docker Engine, then run this installer again:\n\n  https://docs.docker.com/engine/install/\n'
-  fi
-}
-
-# "macos/arm64" describes this machine. It does not describe where the containers go: on macOS
-report_container_host() {
-  _rch=$(container_host_desc)
-  [ "$_rch" = unknown ] || ok "containers run in $_rch"
-}
-
-ensure_container_runtime() {
-  command -v docker >/dev/null 2>&1 || die "No container runtime found." "$(docker_install_hint)"
-  if docker info >/dev/null 2>&1; then ok "container runtime is running"; report_container_host; return; fi
-
-  # A fresh Docker Engine install leaves the socket root-owned, so the daemon is running and the
-  # user still cannot talk to it. Saying "install Docker" here sends people down the wrong path.
-  case "$(docker info 2>&1 || true)" in
-    *"permission denied"*)
-      die "Docker is running, but your user is not allowed to use it." \
-          "Add yourself to the docker group, then start a new shell and run this installer again:
-
-  sudo usermod -aG docker \"$(id -un)\"
-
-(Docker's own post-install step: https://docs.docker.com/engine/install/linux-postinstall/)" ;;
-  esac
-  if command -v colima >/dev/null 2>&1; then
-    info "colima is installed but not running — starting it (this takes a minute)"
-    colima start >/dev/null 2>&1 || die "colima failed to start." "Run 'colima start' yourself to see why."
-    docker info >/dev/null 2>&1 || die "Docker is still unreachable after starting colima."
-    ok "started colima"
-    report_container_host
-    return
-  fi
-  die "Docker is installed but its daemon is not reachable." "$(docker_install_hint)"
-}
-
-# ---------------------------------------------------------------- 2b. bun
+# ---------------------------------------------------------------- 2. bun
 
 # Linux: take the binary out of the official bun image. Docker is already required, the image
 # carries a glibc build for the host architecture, and this needs no unzip and no package manager.
@@ -226,12 +195,6 @@ Datacore's own scripts run on bun. Retry, or install it yourself and run this in
 
 # ---------------------------------------------------------------- 3. download + verify
 
-sha256_of() {
-  if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | cut -d' ' -f1
-  elif command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
-  else die "Neither shasum nor sha256sum is available; cannot verify the download."; fi
-}
-
 fetch() {
   if [ -z "${CURL_RETRY_CHECKED:-}" ]; then
     CURL_RETRY_CHECKED=1
@@ -247,35 +210,72 @@ fetch() {
   fi
 }
 
-# Move the `current` pointer to a version directory and prove it resolves there.
-#
-# `mv` onto an existing symlink-to-a-directory follows the link and moves the source *inside* the
-# target directory, so a plain `mv -f current.new current` only ever worked on a first install;
-# on an upgrade it left `current` pointing at the old version with a stray `current.new` inside
-# it. `mv -h` is the BSD spelling of "do not follow the destination", `-T` the GNU one; unlinking
-# first is the portable last resort. Both the upgrade swap and the rollback go through here.
-point_current_at() {
-  _target=$1
-  ln -sfn "$_target" "$INSTALL_ROOT/current.new"
-  if ! mv -h "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current" 2>/dev/null \
-     && ! mv -T "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current" 2>/dev/null; then
-    if [ -e "$INSTALL_ROOT/current" ] && [ ! -L "$INSTALL_ROOT/current" ]; then
-      rm -f "$INSTALL_ROOT/current.new"
-      die "$INSTALL_ROOT/current is a real directory, not the version pointer." \
-          "Move it aside and run the installer again."
-    fi
-    rm -f "$INSTALL_ROOT/current"
-    mv "$INSTALL_ROOT/current.new" "$INSTALL_ROOT/current"
+# Keep in sync with lib/colima.sh. The standalone installer must check before
+# staging any helper or invoking a bundle, including when upgrading an old CLI.
+require_consistent_bundle_env() (
+  _env=$1
+  [ -f "$_env" ] || exit 0
+  _issue=$(LC_ALL=C awk '
+    match($0, /^[[:blank:]]*(export[[:blank:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:blank:]]*=/) {
+      value = substr($0, RLENGTH + 1)
+      key = substr($0, 1, RLENGTH - 1)
+      sub(/^[[:blank:]]*(export[[:blank:]]+)?/, "", key)
+      sub(/[[:blank:]]+$/, "", key)
+      if (key in first_line) {
+        duplicate = key " on lines " first_line[key] " and " NR
+        exit
+      }
+      first_line[key] = NR
+      if (key !~ /^(COMPOSE_PROJECT_NAME|DATACORE_LOCAL_COMPOSE_PROJECT|DATACORE_COMPOSE_PROJECT)$/) next
+      sub(/^[[:blank:]]+/, "", value)
+      if (match(value, /^("([^"\\]|\\.)*"|\047[^\047]*\047)/) &&
+          substr(value, RLENGTH + 1) ~ /^([[:blank:]]+#.*|[[:space:]]*)$/) {
+        value = substr(value, 2, RLENGTH - 2)
+      } else {
+        sub(/[[:blank:]]+#.*/, "", value)
+        sub(/[[:space:]]+$/, "", value)
+      }
+      # A prefix keeps awk from comparing numeric project names as numbers.
+      value = "project:" value
+      if (keys == "") first_project = value
+      if (first_project != value) conflict = 1
+      keys = keys (keys == "" ? "" : ", ") key " on line " NR
+    }
+    END {
+      if (duplicate != "") print "duplicate:" duplicate
+      else if (conflict) print "conflict:" keys
+    }
+  ' < "$_env" 2>/dev/null) || die "Could not inspect ${2:-$_env}."
+  case "$_issue" in
+    duplicate:*) die "[bundle_env_duplicate_key] ${2:-$_env} assigns ${_issue#duplicate:}." \
+      "Keep exactly one assignment for each key. Keep the Compose project name the running stack uses." \
+      "Find the name with 'docker compose ls' on Colima or the container's 'com.docker.compose.project' label." ;;
+    conflict:*) die "[bundle_env_project_conflict] ${2:-$_env} has conflicting project assignments: ${_issue#conflict:}." \
+      "Make the assignments agree with the Compose project name the running stack uses." ;;
+  esac
+)
+
+require_consistent_pending_bundle_envs() (
+  [ -f "$UPDATE_STATE" ] && [ ! -L "$UPDATE_STATE" ] || exit 0
+  # The recovery helper may need replacing. Check both recorded bundles before
+  # publishing its replacement or letting it act on the interrupted update.
+  if { IFS= read -r _phase && IFS= read -r _previous && IFS= read -r _candidate; } < "$UPDATE_STATE"; then
+    for _bundle in "$_previous" "$_candidate"; do
+      case "$_bundle" in /*) require_consistent_bundle_env "$_bundle/.env" ;; esac
+    done
   fi
-  _resolved=$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)
-  [ "$_resolved" = "$(cd "$_target" && pwd -P)" ] \
-    || die "The 'current' pointer does not resolve to the installed version." \
-           "expected $_target
-     resolved $_resolved"
-}
+)
 
 download_and_verify() {
-  TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+  # Use the physical temp directory for the startup guard and logs,
+  # so they stay reachable if the original TMPDIR symlink changes during the update.
+  TMPDIR=$(CDPATH= cd -P "${TMPDIR:-/tmp}" && pwd -P) || die "Could not resolve the temporary directory."
+  export TMPDIR
+  TMP=$(mktemp -d) || die "Could not create a temporary directory."
+  INSTALL_TMP_CREATED=1
+  trap cleanup_install EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   if [ "$VERSION" = latest ]; then rel="$RELEASE_BASE/latest/download"; else rel="$RELEASE_BASE/download/$VERSION"; fi
 
   # One release carries one archive per architecture: the bundle ships Docker images, and an
@@ -301,18 +301,12 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
      actual $got"
   ok "archive verified (sha256 ${got%"${got#??????????}"}…)"
 
-  # Resolve the install we are replacing before the pointer moves. A new version lands in its own
-  # directory with a template .env, so without this the upgrade would mint fresh secrets and no
-  # longer match the existing database, bridge token or client tokens.
-  if [ -d "$INSTALL_ROOT/current" ]; then
-    PREVIOUS_DIR=$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)
-  fi
-
   # Take the bundle directory from the archive itself. Scanning versions/ and keeping the
   # lexically-last name picks the wrong install as soon as a second version is present — and
   # 0.1.9 sorts after 0.1.10 — so an upgrade, or a deliberate DATACORE_VERSION downgrade, would
   # configure and start a directory this run never unpacked.
-  _name=$(tar -tzf "$TMP/$archive" | sed -n 's|^\(datacore-local-edition-[^/]*\)/.*|\1|p' | head -1)
+  _members=$(tar -tzf "$TMP/$archive") || die "Could not list the bundle archive."
+  _name=$(printf '%s\n' "$_members" | sed -n 's|^\(datacore-local-edition-[^/]*\)/.*|\1|p' | head -1)
   [ -n "$_name" ] || die "The archive did not contain a bundle directory."
   BUNDLE_DIR="$INSTALL_ROOT/versions/$_name"
 
@@ -324,6 +318,13 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
     TARGET_SUPPORTS_STARTUP_GATE=1
   fi
   require_startup_gate
+
+  if printf '%s\n' "$_members" | grep -Fxq "$_name/.env"; then
+    _archive_env="$TMP/bundle.env"
+    tar -xOzf "$TMP/$archive" "$_name/.env" > "$_archive_env" || die "Could not inspect the bundle archive's .env."
+    require_consistent_bundle_env "$_archive_env" "$BUNDLE_DIR/.env"
+    rm -f "$_archive_env"
+  fi
 }
 
 require_startup_gate() {
@@ -335,19 +336,331 @@ require_startup_gate() {
   fi
 }
 
+cleanup_install() {
+  _exit_status=$?
+  trap - EXIT
+  if [ "$_exit_status" -ne 0 ] && [ "$UPDATE_ACTIVE" = 1 ] && update_pending; then
+    (
+      read_update_state || invalid_update_state
+      # No restart is safe before shutdown and the snapshot are verified.
+      case "$UPDATE_PHASE" in runtime-pending|preparing) exit 0 ;; esac
+      require_update_runtime
+      resume_update
+    ) || true
+  fi
+  if [ -n "$CLI_STAGE" ]; then rm -rf "$CLI_STAGE"; fi
+  if [ "$INSTALL_TMP_CREATED" = 1 ]; then rm -rf "$TMP"; fi
+  if [ -n "$INSTALL_LOCK" ]; then rmdir "$INSTALL_LOCK"; fi
+  exit "$_exit_status"
+}
+
+lock_install() {
+  mkdir -p "$INSTALL_ROOT"
+  mkdir "$INSTALL_ROOT/.install-lock" 2>/dev/null || die "[install_busy] Another command is using $INSTALL_ROOT." \
+    "If an interrupted installer left the lock behind, remove $INSTALL_ROOT/.install-lock after it exits."
+  INSTALL_LOCK="$INSTALL_ROOT/.install-lock"
+  trap cleanup_install EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+check_recovery_pending() {
+  if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
+    die "[rollback_recovery_pending] An interrupted update is recorded at $UPDATE_STATE." \
+      "Run: datacore recover"
+  fi
+}
+
+resolve_previous_bundle() {
+  # Resolve the prior bundle under the installer lock, before extracting or moving current.
+  _prior="$INSTALL_ROOT/current"
+  if [ -e "$_prior" ] && [ ! -L "$_prior" ]; then
+    die "$_prior is not an installer symlink."
+  fi
+  if [ ! -f "$_prior/.env" ] && [ -f "$DATA_HOME/.last-good-bundle" ]; then
+    IFS= read -r _prior < "$DATA_HOME/.last-good-bundle" || true
+  fi
+  if [ -z "$PREVIOUS_DIR" ] && [ -f "$_prior/.env" ]; then PREVIOUS_DIR=$(cd "$_prior" && pwd -P); fi
+}
+
 stage_bundle() {
   mkdir -p "$INSTALL_ROOT/versions"
-  tar -xzf "$TMP/$archive" -C "$INSTALL_ROOT/versions"
+  # Reinstalling or returning to a previously staged version must preserve the prior bundle.
+  _stage=$(mktemp -d "$INSTALL_ROOT/versions/.stage-XXXXXXXX")
+  tar -xzf "$TMP/$archive" -C "$_stage"
+  _bundle_name=${BUNDLE_DIR##*/}
+  if [ -e "$BUNDLE_DIR" ] || [ -L "$BUNDLE_DIR" ]; then
+    BUNDLE_DIR="$BUNDLE_DIR-${_stage##*.stage-}"
+  fi
+  mv "$_stage/$_bundle_name" "$BUNDLE_DIR"
+  rmdir "$_stage"
   [ -d "$BUNDLE_DIR" ] || die "The archive did not unpack to $BUNDLE_DIR."
-
-  point_current_at "$BUNDLE_DIR"
-  # Same version re-installed, or no previous install: nothing to inherit.
-  if [ "$PREVIOUS_DIR" = "$BUNDLE_DIR" ] || [ ! -f "$PREVIOUS_DIR/.env" ]; then PREVIOUS_DIR=''; fi
+  BUNDLE_DIR=$(cd "$BUNDLE_DIR" && pwd -P)
   if [ -n "$PREVIOUS_DIR" ]; then
     ok "installed $(basename "$BUNDLE_DIR") (upgrade from $(basename "$PREVIOUS_DIR"))"
   else
     ok "installed $(basename "$BUNDLE_DIR")"
   fi
+}
+
+# ---------------------------------------------------------------- pre-update database backup
+
+prepare_pending_update() {
+  [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ] || return 0
+  RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
+  [ -f "$RECOVERY_LIB" ] || check_recovery_pending
+  . "$RECOVERY_LIB"
+  if ! command -v require_update_state_v2 >/dev/null 2>&1; then
+    if command -v invalid_update_state >/dev/null 2>&1; then invalid_update_state; fi
+    die "[rollback_state_invalid] Could not use the recovery state at $UPDATE_STATE." \
+      "Keep the recovery marker and the pre-update archive. Leave the Datacore stack stopped." \
+      "Open an issue in this repository and include the recovery marker path: $UPDATE_STATE"
+  fi
+  require_update_state_v2
+  case "$UPDATE_PHASE" in runtime-pending|preparing) return 0 ;; esac
+  RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
+  case "$UPDATE_PHASE" in
+    candidate-launching)
+      if [ "${DATACORE_SKIP_START:-0}" = 1 ] || ! hold_update_stack; then
+        update_failed_after_start
+      fi
+      UPDATE_RETRY_FLOOR=$BUNDLE_DIR
+      UPDATE_ACTIVE=1
+      ;;
+    restoring)
+      if command -v restore_pending >/dev/null 2>&1; then restore_pending; fi
+      die "[update_restore_pending] Finish the selected restore with: datacore recover --restore-backup"
+      ;;
+    *)
+      resume_update update
+      if ! update_pending; then PREVIOUS_DIR=''; fi
+      PRE_UPDATE_BACKUP=''
+      BACKUP_DIGEST=''
+      ;;
+  esac
+}
+
+require_fix_forward_version() {
+  [ -n "$UPDATE_RETRY_FLOOR" ] || return 0
+  # The staged directory can have an eight-character suffix on a reinstall.
+  _floor=$(printf '%s\n' "${UPDATE_RETRY_FLOOR##*/}" | sed -nE 's/^datacore-local-edition-([0-9]+\.[0-9]+\.[0-9]+)(-[[:alnum:]]{8})?$/\1/p')
+  _retry=$(printf '%s\n' "${BUNDLE_DIR##*/}" | sed -nE 's/^datacore-local-edition-([0-9]+\.[0-9]+\.[0-9]+)$/\1/p')
+  [ -n "$_floor" ] && [ -n "$_retry" ] &&
+    awk -v floor="$_floor" -v retry="$_retry" 'BEGIN {
+      split(floor, old, "."); split(retry, new, ".");
+      for (i = 1; i <= 3; i++) {
+        if (new[i]+0 != old[i]+0) exit !(new[i]+0 > old[i]+0)
+      }
+    }' ||
+    die "[update_requires_fix_forward] Use a release at least as new as ${UPDATE_RETRY_FLOOR##*/}."
+}
+
+prepare_native_update_runtime() {
+  if UPDATE_DOCKER_CONTEXT=$(docker context show 2>/dev/null) && [ -n "$UPDATE_DOCKER_CONTEXT" ] &&
+    UPDATE_DOCKER_ENDPOINT=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ -n "$UPDATE_DOCKER_ENDPOINT" ] &&
+    UPDATE_DOCKER_ID=$(docker info --format '{{.ID}}' 2>/dev/null) && [ -n "$UPDATE_DOCKER_ID" ]; then
+    return
+  fi
+  UPDATE_PHASE=runtime-pending
+  UPDATE_DOCKER_CONTEXT='' UPDATE_DOCKER_ENDPOINT='' UPDATE_DOCKER_ID=''
+  write_update_phase "$UPDATE_PHASE" ||
+    die "[rollback_state_failed] Could not record the runtime hold at $UPDATE_STATE. Repair access to the marker path, then run: datacore update"
+  die "[update_runtime_unavailable] Could not reach Docker Engine for Compose project '$COMPOSE_PROJECT'." \
+    "Datacore startup is on hold at $UPDATE_STATE. Start Docker Engine, then run: datacore update"
+}
+
+prepare_previous_runtime() {
+  if [ "$PLATFORM_OS" = macos ]; then
+    prepare_colima_bundle "$PREVIOUS_DIR" "$BUNDLE_DIR"
+  fi
+  if [ -n "$UPDATE_RETRY_FLOOR" ]; then
+    require_update_runtime
+    return
+  fi
+  if update_pending && [ "$UPDATE_PHASE" = preparing ]; then
+    require_update_runtime
+    begin_update_preparation
+    return
+  fi
+  DATA_HOME=$(update_bundle_data_home "$PREVIOUS_DIR") ||
+    die "[update_backup_failed] The previous bundle has no usable DATACORE_HOME. Repair $PREVIOUS_DIR/.env, then run: datacore update"
+  if [ "$PLATFORM_OS" = macos ]; then
+    _old_project=$(read_colima_bundle_project "$PREVIOUS_DIR") || exit 1
+  else
+    _old_project=$(update_env_value "$PREVIOUS_DIR/.env" COMPOSE_PROJECT_NAME)
+  fi
+  _old_project=${_old_project:-datacore-local}
+  if [ -n "${DATACORE_COMPOSE_PROJECT:-}" ] && [ "$COMPOSE_PROJECT" != "$_old_project" ]; then
+    die "[update_backup_failed] The previous stack uses Compose project $_old_project." \
+      "Use that project when updating this install so its writers can be stopped."
+  fi
+  COMPOSE_PROJECT=$_old_project
+  DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
+
+  if [ "$PLATFORM_OS" = macos ]; then
+    require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1
+  else
+    prepare_native_update_runtime
+  fi
+  mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME. Repair access, then run: datacore update"
+  DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) ||
+    die "[update_backup_failed] Could not resolve the data directory. Repair DATACORE_HOME in $PREVIOUS_DIR/.env, then run: datacore update"
+  begin_update_preparation
+  activate_update_runtime
+  report_container_host
+}
+
+begin_update_preparation() {
+  RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
+  UPDATE_PHASE=preparing
+  write_update_phase "$UPDATE_PHASE" || recovery_failed rollback_state_failed "Could not record update preparation."
+  suspend_update_login_agent ||
+    recovery_failed update_login_agent_failed "Could not disarm the macOS login agent. Disable the Datacore login agent."
+}
+
+snapshot_command() {
+  if [ -z "$SNAPSHOT_IMAGE" ]; then
+    "$@"
+  else
+    _snapshot_command=$1
+    shift
+    # Rootful Linux can have container-owned, mode 0700 PGDATA. Use the
+    # previous bundle's local Postgres image to read it without a writer.
+    docker run --rm --pull=never --network none --user 0 \
+      -v "$DATA_HOME:$DATA_HOME:ro" \
+      --entrypoint "$_snapshot_command" "$SNAPSHOT_IMAGE" "$@"
+  fi
+}
+
+archive_stopped_data() {
+  if [ -n "$SNAPSHOT_IMAGE" ]; then
+    snapshot_command tar -czf - -C "$DATA_HOME" . > "$1"
+  else
+    tar -czf "$1" -C "$DATA_HOME" .
+  fi
+}
+
+prune_pre_update_backups() {
+  # Archive directory names are generated by mktemp. Always count the active backup first.
+  _backup_count=1
+  LC_ALL=C ls -1t "$1" | while IFS= read -r _backup_name; do
+    case "$_backup_name" in pre-update-????????) ;; *) continue ;; esac
+    _old_archive="$1/$_backup_name/backup.tar.gz"
+    [ "$_old_archive" != "$PRE_UPDATE_BACKUP" ] && [ -f "$_old_archive" ] \
+      && [ ! -L "$1/$_backup_name" ] || continue
+    _backup_count=$((_backup_count + 1))
+    if [ "$_backup_count" -gt 3 ]; then
+      if ! rm -f "$_old_archive" || ! rmdir "$1/$_backup_name"; then
+        warn "Could not prune pre-update backup $_old_archive."
+      fi
+    fi
+  done
+}
+
+backup_before_update() {
+  if [ -n "$UPDATE_RETRY_FLOOR" ]; then
+    require_update_runtime
+    info "Retrying with existing data. Pre-update backup: $PRE_UPDATE_BACKUP"
+    return 0
+  fi
+  if [ -z "$PREVIOUS_DIR" ]; then
+    if [ -d "$DATA_HOME" ]; then
+      _data_entry=$(find "$DATA_HOME/" -mindepth 1 -maxdepth 1 -print -quit) ||
+        die "[update_backup_failed] Could not inspect $DATA_HOME."
+    elif [ -e "$DATA_HOME" ] || [ -L "$DATA_HOME" ]; then
+      die "[update_backup_failed] The data directory is invalid: $DATA_HOME."
+    else
+      _data_entry=''
+    fi
+    [ -z "$_data_entry" ] || die "[update_backup_failed] There is existing data at $DATA_HOME but no previous bundle." \
+      "Restore the previous installation's current link before updating this data."
+    info "Skipping the pre-update backup because the install has no existing data."
+    return 0
+  fi
+
+  require_update_runtime
+  _backup_root="$INSTALL_ROOT/backups"
+  restore_destination_matches || die "[update_backup_failed] The previous bundle's data path changed. Restore DATACORE_HOME in $PREVIOUS_DIR/.env to $DATA_HOME, then run: datacore update"
+  _physical_root=$(cd -P "$INSTALL_ROOT" && pwd -P)
+  case "$_physical_root/" in
+    "$DATA_HOME/"*)
+      die "[update_backup_failed] The data directory must be separate from the installer and its backups: $DATA_HOME." ;;
+  esac
+  [ "$DATA_HOME" != / ] || die "[update_backup_failed] The filesystem root cannot be used as the data directory."
+  mkdir -p "$_backup_root" || die "[update_backup_failed] Could not create $_backup_root."
+  _backup_root=$(cd "$_backup_root" && pwd -P)
+  case "$_backup_root/" in "$DATA_HOME/"*) die "[update_backup_failed] Backups must be outside $DATA_HOME." ;; esac
+  if ! _data_size=$(du -sk "$DATA_HOME" 2>/dev/null); then
+    SNAPSHOT_IMAGE=$(update_env_value "$PREVIOUS_DIR/.env" POSTGRES_IMAGE)
+    [ -n "$SNAPSHOT_IMAGE" ] || die "[update_backup_failed] The previous bundle has no POSTGRES_IMAGE for the backup reader."
+    if ! docker image inspect "$SNAPSHOT_IMAGE" >/dev/null 2>&1; then
+      _postgres_archive="$PREVIOUS_DIR/images/postgres.tar"
+      [ -f "$_postgres_archive" ] && docker load -i "$_postgres_archive" >/dev/null &&
+        docker image inspect "$SNAPSHOT_IMAGE" >/dev/null 2>&1 ||
+        die "[update_backup_image_unavailable] Could not load $SNAPSHOT_IMAGE for the pre-update backup from $_postgres_archive." \
+          "The update stopped before shutting down the previous stack. Restore the bundled image archive or load the image locally, then retry with datacore update."
+    fi
+    _data_size=$(snapshot_command du -sk "$DATA_HOME") ||
+      die "[update_backup_failed] Could not measure data at $DATA_HOME."
+  fi
+  _needed_kib=$(printf '%s\n' "$_data_size" | awk '{printf "%.0f\n", $1 + 1024}')
+  _backup_space=$(df -Pk "$_backup_root") || die "[update_backup_failed] Could not check free space at $_backup_root."
+  _free_kib=$(printf '%s\n' "$_backup_space" | awk 'NR == 2 {print $4}')
+  [ -n "$_free_kib" ] || die "[update_backup_failed] Could not check free space at $_backup_root."
+  [ "$_free_kib" -ge "$_needed_kib" ] || die \
+    "[update_backup_insufficient_space] Not enough disk space for the pre-update backup at $_backup_root." \
+    "Need at least $_needed_kib KiB, have $_free_kib KiB. Free space and rerun the update."
+
+  UPDATE_ACTIVE=1
+  require_update_runtime
+  if ! stop_update_stack "$PREVIOUS_DIR"; then
+    require_update_runtime
+    [ "$PLATFORM_OS" = macos ] ||
+      recovery_failed update_backup_failed "Could not stop the previous stack. Stop Compose project '$COMPOSE_PROJECT' on the recorded Docker daemon."
+    warn "The stop helper failed. Checking for running project containers on Colima. See $RECOVERY_LOG."
+  fi
+  list_running_update_containers && [ -z "$_running" ] ||
+    recovery_failed update_backup_failed "Could not confirm shutdown. Verify that all containers in Compose project '$COMPOSE_PROJECT' are stopped on the recorded Docker daemon."
+  _has_database=0
+  if [ -e "$DATA_HOME/postgres" ] || [ -L "$DATA_HOME/postgres" ]; then
+    _has_database=1
+    [ -d "$DATA_HOME/postgres" ] && [ ! -L "$DATA_HOME/postgres" ] &&
+      [ ! -L "$DATA_HOME/coordinator" ] && [ ! -L "$DATA_HOME/coordinator/executors.json" ] &&
+      [ -f "$DATA_HOME/coordinator/executors.json" ] && [ -s "$DATA_HOME/coordinator/executors.json" ] ||
+      recovery_failed update_backup_failed "PostgreSQL and its Coordinator configuration must be local to the data directory."
+    _unsafe_pg=$(snapshot_command find "$DATA_HOME/postgres" \( -type l -o -name postmaster.pid \) -print) ||
+      recovery_failed update_backup_failed "Could not inspect PostgreSQL data at $DATA_HOME/postgres."
+    [ -z "$_unsafe_pg" ] || recovery_failed update_backup_failed \
+      "Could not confirm stopped, local PostgreSQL data at $DATA_HOME/postgres. Stop any PostgreSQL writer cleanly, verify postmaster.pid is gone, and check for symlinks."
+  fi
+
+  _backup_dir=$(mktemp -d "$_backup_root/pre-update-XXXXXXXX") ||
+    recovery_failed update_backup_failed "Could not reserve a backup path in $_backup_root."
+  PRE_UPDATE_BACKUP="$_backup_dir/backup.tar.gz"
+  # Keep the complete stopped snapshot, including the Coordinator executors
+  # configuration omitted by the 0.1.95 backup helper.
+  if ! archive_stopped_data "$_backup_dir/backup.partial" >> "$RECOVERY_LOG" 2>&1 ||
+    ! gzip -t "$_backup_dir/backup.partial" >> "$RECOVERY_LOG" 2>&1 ||
+    ! tar -tzf "$_backup_dir/backup.partial" > "$TMP/pre-update-members" 2>> "$RECOVERY_LOG" ||
+    { [ "$_has_database" = 1 ] &&
+      { ! grep -Fxq './coordinator/executors.json' "$TMP/pre-update-members" ||
+        grep -Fxq './postgres/postmaster.pid' "$TMP/pre-update-members"; }; } ||
+    ! mv "$_backup_dir/backup.partial" "$PRE_UPDATE_BACKUP"; then
+    rm -f "$_backup_dir/backup.partial"
+    rmdir "$_backup_dir"
+    PRE_UPDATE_BACKUP=''
+    recovery_failed update_backup_failed "Could not back up $DATA_HOME before the update. The candidate never launched."
+  fi
+  list_running_update_containers && [ -z "$_running" ] ||
+    recovery_failed update_backup_failed "Could not confirm the previous stack stayed stopped during backup. Verify shutdown on the recorded Docker daemon."
+  BACKUP_DIGEST=$(sha256_of "$PRE_UPDATE_BACKUP") &&
+    [ -n "$BACKUP_DIGEST" ] && sync_recovery_path "$PRE_UPDATE_BACKUP" &&
+    sync_recovery_path "$_backup_dir" && sync_recovery_path "$_backup_root" &&
+    write_update_phase backup-taken ||
+    recovery_failed rollback_state_failed "Could not record the verified backup. The candidate never launched."
+  UPDATE_PHASE=backup-taken
+  ok "Saved pre-update backup at $PRE_UPDATE_BACKUP"
+  prune_pre_update_backups "$_backup_root"
 }
 
 # ---------------------------------------------------------------- 4. licence
@@ -399,6 +712,11 @@ prepare_env() {
   # costs nothing and leaves a complete .env behind; start_stack runs the same script again once the
   # map is in place.
   if [ ! -f .env ]; then
+    if [ "${PLATFORM_OS:-}" = macos ]; then
+      prepare_colima_bundle "$BUNDLE_DIR"
+      require_colima_runtime
+      export_colima_project "$COMPOSE_PROJECT"
+    fi
     _envlog="${TMPDIR:-/tmp}/datacore-env.$$.log"
     DATACORE_HOME="$DATA_HOME" DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 \
       ./install-datacore-local.sh >"$_envlog" 2>&1 || true
@@ -415,9 +733,9 @@ Full output: $_envlog"
   # replacing the .env.example placeholder: the bundle's own generator writes
   # DATACORE_HOME=$HOME/.datacore-local, which is a path another Datacore install may already own, so
   # honouring it would point a new install at an existing install's data.
-  if grep -q '^DATACORE_HOME=' .env 2>/dev/null; then
+  if grep -Eq '^(export )?DATACORE_HOME=' .env 2>/dev/null; then
     tmp_env=$(mktemp)
-    sed "s|^DATACORE_HOME=.*|DATACORE_HOME=$DATA_HOME|" .env > "$tmp_env" && mv "$tmp_env" .env
+    sed -E "s|^(export )?DATACORE_HOME=.*|DATACORE_HOME=$DATA_HOME|" .env > "$tmp_env" && mv "$tmp_env" .env
   else
     printf 'DATACORE_HOME=%s\n' "$DATA_HOME" >> .env
   fi
@@ -474,7 +792,7 @@ Full output: $_envlog"
       *) _ws_keep="$_ws_val" ;;
     esac
   done <<WS_COPIES
-$(grep '^DATACORE_WORKER_PROJECT_WORKSPACES=' .env 2>/dev/null || true)
+$(grep -E '^(export )?DATACORE_WORKER_PROJECT_WORKSPACES=' .env 2>/dev/null || true)
 WS_COPIES
 
   if [ -z "$_ws_keep" ]; then
@@ -489,7 +807,7 @@ WS_COPIES
   # dropped, and a file that never had the key gets it appended.
   _ws_tmp=$(mktemp) || die "Could not create a temporary file."
   WS_LINE="DATACORE_WORKER_PROJECT_WORKSPACES='$_ws_keep'" awk '
-    /^DATACORE_WORKER_PROJECT_WORKSPACES=/ {
+    /^(export )?DATACORE_WORKER_PROJECT_WORKSPACES=/ {
       if (!done) { print ENVIRON["WS_LINE"]; done = 1 }
       next
     }
@@ -511,29 +829,139 @@ WS_COPIES
   fi
   # <<< worker-project-map
 
-  # Compose derives its project name from the directory, which is the 'current' symlink. Pinning it
-  # stops a hand-run 'docker compose' here from forking a second stack. It does not rename the
-  # bundle's own stack, which uses a fixed project name of its own.
-  grep -q '^COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
-  # COMPOSE_PROJECT_NAME in .env only governs a hand-run `docker compose` in the bundle directory.
-  # The bundle's own scripts read DATACORE_LOCAL_COMPOSE_PROJECT, so without exporting it the
-  # DATACORE_COMPOSE_PROJECT knob renamed nothing and two installs still drove one set of
-  # containers: the second install reconciled the first install's running stack to its own config.
-  # The default is unchanged, so an existing install's containers keep their names across an upgrade.
+  # Keep the saved project when opening an existing bundle on Colima.
+  if [ "$PLATFORM_OS" = macos ]; then
+    _saved_project=$(read_colima_bundle_project "$BUNDLE_DIR") || exit 1
+    COMPOSE_PROJECT=${_saved_project:-$COMPOSE_PROJECT}
+    grep -Eq '^(export )?COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
+    export_colima_project "$COMPOSE_PROJECT"
+  else
+    grep -q '^COMPOSE_PROJECT_NAME=' .env || printf 'COMPOSE_PROJECT_NAME=%s\n' "$COMPOSE_PROJECT" >> .env
+  fi
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
   ok "configuration prepared (nothing for you to edit)"
+}
+
+# The shipped bundle rolls back its installer files and tries an image-only restart. Guard its
+# Compose calls for the duration of the upgrade so only the candidate can start.
+prepare_upgrade_guard() {
+  UPDATE_DOCKER=$(command -v docker) || die "Could not locate Docker for the update."
+  UPDATE_DOCKER_COMPOSE=$(command -v docker-compose || true)
+  UPDATE_CANDIDATE="$BUNDLE_DIR"
+  mkdir "$TMP/update-bin"
+  # A bundle can filter its Docker child's environment. Keep the update
+  # guard's inputs beside its executable in the installer's private temp dir.
+  printf '%s\n' "$UPDATE_DOCKER" "$UPDATE_DOCKER_COMPOSE" "$UPDATE_CANDIDATE" \
+    "$INSTALL_ROOT" "$RECOVERY_LIB" "$UPDATE_STATE" "$PLATFORM_OS" "$COLIMA_LIB" \
+    "$COMPOSE_PROJECT" "${DOCKER_HOST:-}" "${DOCKER_CONTEXT:-}" \
+    > "$TMP/update-bin/config"
+  cat > "$TMP/update-bin/docker" <<'GUARD'
+#!/bin/sh
+set -eu
+
+die() { printf '%s\n' "$@" >&2; exit 1; }
+
+{
+  IFS= read -r UPDATE_DOCKER &&
+  IFS= read -r UPDATE_DOCKER_COMPOSE &&
+  IFS= read -r UPDATE_CANDIDATE &&
+  IFS= read -r INSTALL_ROOT &&
+  IFS= read -r RECOVERY_LIB &&
+  IFS= read -r UPDATE_STATE &&
+  IFS= read -r PLATFORM_OS &&
+  IFS= read -r COLIMA_LIB &&
+  IFS= read -r UPDATE_PROJECT &&
+  IFS= read -r UPDATE_HOST &&
+  IFS= read -r UPDATE_CONTEXT
+} < "$(dirname "$0")/config" || die 'Could not read the Docker update guard configuration.'
+
+# Runtime checks can call the real CLI without entering this guard again.
+docker() { "$UPDATE_DOCKER" "$@"; }
+if [ "$PLATFORM_OS" = macos ]; then
+  . "$COLIMA_LIB"
+  export_colima_project "$UPDATE_PROJECT"
+  require_colima_runtime
+else
+  unset DOCKER_HOST DOCKER_CONTEXT
+  if [ -n "$UPDATE_HOST" ]; then DOCKER_HOST=$UPDATE_HOST; export DOCKER_HOST; fi
+  if [ -n "$UPDATE_CONTEXT" ]; then DOCKER_CONTEXT=$UPDATE_CONTEXT; export DOCKER_CONTEXT; fi
+fi
+
+guard_start() {
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -p|--project-name|-f|--file|--profile|--project-directory|--env-file) shift 2 ;;
+      -*) shift ;;
+      up|start|restart|run) break ;;
+      *) return 0 ;;
+    esac
+  done
+  [ "$#" -gt 0 ] || return 0
+  if [ "$PLATFORM_OS" = macos ]; then prepare_colima_bundle "$UPDATE_CANDIDATE"; fi
+  if [ "$(pwd -P)" != "$UPDATE_CANDIDATE" ] ||
+    { [ -n "$workspace_env" ] && ! cmp -s "$workspace_env" "$UPDATE_CANDIDATE/.env"; }; then
+    echo 'Previous stack restart blocked during the update.' >&2
+    exit 1
+  fi
+  # The containerized Compose fallback runs in the caller's directory. The bundle's
+  # rollback uses --remove-orphans even if the mirrored .env matches the candidate's.
+  for arg do
+    if [ -n "$workspace_env" ] && [ "$arg" = --remove-orphans ]; then
+      echo 'Previous stack restart blocked during the update.' >&2
+      exit 1
+    fi
+  done
+  . "$RECOVERY_LIB"
+  read_update_state || invalid_update_state
+  require_update_runtime
+  _candidate_home=$(update_env_value "$UPDATE_CANDIDATE/.env" DATACORE_HOME)
+  case "$_candidate_home" in
+    /*) ;;
+    *) die 'Candidate DATACORE_HOME must be an absolute path before the update can start.' ;;
+  esac
+  if [ "$(cd -P "$_candidate_home" && pwd -P)" != "$DATA_HOME" ]; then
+    echo 'Candidate DATACORE_HOME does not match the stopped pre-update snapshot.' >&2
+    exit 1
+  fi
+  case "$UPDATE_PHASE" in
+    backup-taken|candidate-launching)
+      if [ "$UPDATE_PHASE" = backup-taken ] || [ "$BUNDLE_DIR" != "$UPDATE_CANDIDATE" ]; then
+        if [ "$PLATFORM_OS" = macos ]; then require_no_desktop_stack "$COMPOSE_PROJECT" || exit 1; fi
+        BUNDLE_DIR="$UPDATE_CANDIDATE" write_update_phase candidate-launching ||
+          die 'Could not record that the update candidate is starting.'
+      fi ;;
+    *) die "Candidate startup is blocked during update phase '$UPDATE_PHASE'." ;;
+  esac
+}
+
+workspace_env=''
+case "${0##*/}:${1:-}" in
+  docker-compose:*) guard_start "$@"; exec "$UPDATE_DOCKER_COMPOSE" "$@" ;;
+  docker:compose) ( shift; guard_start "$@" ) || exit 1 ;;
+  docker:load)
+    case "${3:-}" in
+      "$UPDATE_CANDIDATE"/images/*.tar) ;;
+      *) die 'Docker image loads are limited to the candidate bundle during an update.' ;;
+    esac ;;
+  docker:run)
+    # Local Edition's Compose-in-Docker fallback mounts a mirrored bundle at /workspace.
+    if [ "$#" -ge 11 ] && [ "$4" = /docker-compose ] && [ "${8%:/workspace}" != "$8" ]; then
+      workspace_env="${8%:/workspace}/.env"
+      ( shift 11; guard_start "$@" ) || exit 1
+    fi ;;
+esac
+exec "$UPDATE_DOCKER" "$@"
+GUARD
+  chmod +x "$TMP/update-bin/docker"
+  if [ -n "$UPDATE_DOCKER_COMPOSE" ]; then
+    ln -s docker "$TMP/update-bin/docker-compose"
+  fi
 }
 
 startup_failed() {
   _failed_log=$1
   if [ -n "$PREVIOUS_DIR" ]; then
-    # The transactional helper reports its stack rollback result. Restore the
-    # outer link even if the helper failed before entering its transaction.
-    if [ "$(cd "$INSTALL_ROOT/current" 2>/dev/null && pwd -P || true)" != "$PREVIOUS_DIR" ]; then
-      point_current_at "$PREVIOUS_DIR"
-    fi
-    die "The upgrade failed. The current link points to $(basename "$PREVIOUS_DIR")." "$(tail -12 "$_failed_log")" \
-      "Full output: $_failed_log"
+    die "Candidate startup failed." "Full output: $_failed_log"
   fi
   die "Datacore failed to start." "$(tail -12 "$_failed_log")" \
     "Full output: $_failed_log" "Diagnose: $BIN_DIR/datacore doctor"
@@ -541,6 +969,7 @@ startup_failed() {
 
 start_stack() {
   require_startup_gate
+  if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$BUNDLE_DIR" "$PREVIOUS_DIR"; fi
   cd "$BUNDLE_DIR" || die "Could not enter the bundle at $BUNDLE_DIR."
   if [ -n "$PREVIOUS_DIR" ]; then
     _cmd=./update-datacore-local.sh; set -- "$PREVIOUS_DIR"
@@ -552,26 +981,58 @@ start_stack() {
 
   _log=$(mktemp "${TMPDIR:-/tmp}/datacore-start.XXXXXX") || die "Could not create a Startup log."
   _gate_log="$TMP/startup-gate.log"
+  _gate_passed="$TMP/startup-gate-passed"
+  _start_path=$PATH
+  if [ -n "$PREVIOUS_DIR" ]; then
+    require_update_launch_runtime
+    prepare_upgrade_guard
+    _start_path="$TMP/update-bin:$PATH"
+  else
+    if [ "${PLATFORM_OS:-}" = macos ]; then
+      require_no_desktop_stack "$COMPOSE_PROJECT" "$INSTALL_ROOT" "$BUNDLE_DIR" || exit 1
+      require_colima_runtime
+    fi
+    point_current_at "$BUNDLE_DIR"
+  fi
   if [ "$_cmd" != ./start-datacore-local.sh ]; then
-    # The bundle runs this callback before publishing last-good or client config.
-    # A failing check returns to its installer, which restores the previous stack.
+    # The callback runs before promotion. Record its result in this run's temp
+    # directory and publish candidate-ready only after the bundle commits.
     _gate_script="$TMP/startup-gate.sh"
+    export PLATFORM_OS COLIMA_LIB
     startup_gate_functions >"$_gate_script"
     cat >>"$_gate_script" <<'RUN_STARTUP_GATE'
 B='' D='' R=''
 BUNDLE_DIR=$PWD
 BIN_DIR=$DATACORE_STARTUP_BIN_DIR
 check_startup >"$DATACORE_STARTUP_GATE_LOG" 2>&1
+: > "$DATACORE_STARTUP_GATE_PASSED"
 RUN_STARTUP_GATE
     _stderr="$TMP/startup-helper.stderr"
-    if ! DATACORE_LOCAL_EDITION_STARTUP_GATE="$_gate_script" DATACORE_STARTUP_BIN_DIR="$BIN_DIR" \
-      DATACORE_STARTUP_GATE_LOG="$_gate_log" "$_cmd" "$@" >"$_log" 2>"$_stderr"; then
+    if ! PATH="$_start_path" DATACORE_LOCAL_EDITION_STARTUP_GATE="$_gate_script" DATACORE_STARTUP_BIN_DIR="$BIN_DIR" \
+      DATACORE_STARTUP_GATE_PASSED="$_gate_passed" DATACORE_STARTUP_GATE_LOG="$_gate_log" \
+      "$_cmd" "$@" >"$_log" 2>"$_stderr"; then
       if [ -f "$_gate_log" ]; then cat "$_gate_log" >&2; fi
       cat "$_stderr" >>"$_log"
       startup_failed "$_log"
     fi
     # Keep post-commit warnings, including instructions for superseded credentials.
     cat "$_stderr" >&2
+    if [ -n "$PREVIOUS_DIR" ]; then
+      # The bundle owns the current link in the version directory. Publish the
+      # wrapper's current link after verifying the bundle's promotion and last-good.
+      if ! { [ -f "$_gate_passed" ] && [ "$(sed -n '1p' "$UPDATE_STATE")" = candidate-launching ] &&
+        [ "$(sed -n '3p' "$UPDATE_STATE")" = "$BUNDLE_DIR" ] &&
+        candidate_promotion_complete &&
+        (point_current_at "$BUNDLE_DIR") &&
+        sync_recovery_path "$(dirname "$BUNDLE_DIR")" &&
+        sync_recovery_path "$DATA_HOME/.last-good-bundle" && sync_recovery_path "$DATA_HOME" &&
+        write_update_phase candidate-ready; } >> "$_log" 2>&1; then
+        printf 'The candidate did not complete readiness and promotion.\n' >> "$_log"
+        startup_failed "$_log"
+      fi
+      finish_update_recovery
+    fi
+    [ -f "$_gate_passed" ] || startup_failed "$_log"
   else
     # Check Startup here when restarting an installed bundle, which writes no last-good record.
     if ! DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh >"$_log" 2>&1; then
@@ -599,6 +1060,10 @@ RUN_STARTUP_GATE
 # installed here, and moves the rest to a catalogue file beside the registry so `datacore worker
 # add` can enable any of them later without minting anything.
 lean_workers() {
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    prepare_colima_bundle "$INSTALL_ROOT/current"
+    require_colima_runtime
+  fi
   _w="$BIN_DIR/lib/worker.sh"
   if [ ! -f "$_w" ]; then
     die "The worker helper is missing at $_w. Re-run the installer to restore it."
@@ -647,15 +1112,72 @@ die()  {
   exit 1
 }
 
-# every container lives in a Linux VM, and colima can run several profiles at once, each with its
-# own Datacore and its own forwarded host ports. Name the one being installed into, so landing in
-# the wrong VM is visible on the first screen instead of surfacing later as an auth failure.
+sha256_of() {
+  if command -v shasum >/dev/null 2>&1; then _digest_line=$(shasum -a 256 "$1") || return 1
+  elif command -v sha256sum >/dev/null 2>&1; then _digest_line=$(sha256sum "$1") || return 1
+  else die "Neither shasum nor sha256sum is available; cannot verify the download."; fi
+  printf '%s\n' "${_digest_line%% *}"
+}
+
+# Replace the version pointer atomically, including when it targets a directory.
+point_current_at() {
+  _target=$1
+  _current="$INSTALL_ROOT/current"
+  _expected=$(cd "$_target" && pwd -P) || die "Could not resolve $_target."
+  if [ -e "$_current" ] && [ ! -L "$_current" ]; then
+    die "$_current is not an installer symlink."
+  fi
+  ln -sfn "$_target" "$INSTALL_ROOT/current.new" &&
+    { mv -h "$INSTALL_ROOT/current.new" "$_current" 2>/dev/null ||
+      mv -T "$INSTALL_ROOT/current.new" "$_current"; } ||
+    die "Could not replace $_current with a link to $_target."
+  _resolved=$(cd "$_current" && pwd -P) && [ "$_resolved" = "$_expected" ] ||
+    die "$_current does not resolve to $_target."
+}
+
 container_host_desc() {
-  _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
+  if [ "$PLATFORM_OS" = macos ]; then
+    _chd_ctx=colima
+  else
+    _chd_ctx=$(docker context show 2>/dev/null) || _chd_ctx=""
+  fi
   _chd_os=$(docker info --format '{{.OperatingSystem}}/{{.Architecture}}' 2>/dev/null) || _chd_os=""
   if [ -n "$_chd_ctx" ] && [ -n "$_chd_os" ]; then printf "'%s' (%s)" "$_chd_ctx" "$_chd_os"
   elif [ -n "$_chd_os" ]; then printf '%s' "$_chd_os"
   else printf 'unknown'; fi
+}
+
+report_container_host() {
+  _rch=$(container_host_desc)
+  [ "$_rch" = unknown ] || ok "containers run in $_rch"
+}
+
+ensure_container_runtime() {
+  if [ "$PLATFORM_OS" = macos ]; then
+    . "$COLIMA_LIB"
+    require_no_desktop_stack "$COMPOSE_PROJECT" "$INSTALL_ROOT" "$BUNDLE_DIR" || exit 1
+    ensure_colima_runtime
+    ok "Colima is running"
+    report_container_host
+    return
+  fi
+
+  command -v docker >/dev/null 2>&1 ||
+    die "No container runtime found." "Install Docker Engine, then retry: https://docs.docker.com/engine/install/"
+  if docker info >/dev/null 2>&1; then ok "container runtime is running"; report_container_host; return; fi
+
+  # A fresh Docker Engine install leaves the socket root-owned, so the daemon is running and the
+  # user still cannot talk to it. Saying "install Docker" here sends people down the wrong path.
+  case "$(docker info 2>&1 || true)" in
+    *"permission denied"*)
+      die "Docker is running, but your user is not allowed to use it." \
+          "Add yourself to the docker group, then start a new shell and run this installer again:
+
+  sudo usermod -aG docker \"$(id -un)\"
+
+(Docker's own post-install step: https://docs.docker.com/engine/install/linux-postinstall/)" ;;
+  esac
+  die "Docker is installed but its daemon is not reachable." "Run 'sudo systemctl start docker', then retry."
 }
 
 # Who else is listening on this port, in the words of whatever tool the machine has.
@@ -790,6 +1312,11 @@ doctor_report_ok() {
 }
 
 gate_on_doctor() {
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    . "$COLIMA_LIB"
+    prepare_colima_bundle "$BUNDLE_DIR"
+    require_colima_runtime
+  fi
   _dlog="${TMPDIR:-/tmp}/datacore-doctor.$$.log"
   _doctor_status=0
   "$BUNDLE_DIR/doctor.sh" >"$_dlog" 2>&1 || _doctor_status=$?
@@ -891,7 +1418,11 @@ ensure_front_door_identity() {
   # The value is piped straight into the tokens file: putting a bearer token in a shell variable or
   # on a command line is how it ends up in a process listing or a shell history.
   _mint="${TMPDIR:-/tmp}/datacore-mint.$$"
-  if ! (cd "$BUNDLE_DIR" && docker compose -f docker-compose.yml exec -T runtime \
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    prepare_colima_bundle "$BUNDLE_DIR"
+    require_colima_runtime
+  fi
+  if ! (cd "$BUNDLE_DIR" && docker compose -p "$COMPOSE_PROJECT" -f docker-compose.yml exec -T runtime \
           /app/datacore agent-create --agent-id "$_fd" \
           --scopes 'events:read,events:write,facts:read,tasks:read,tasks:write') >"$_mint" 2>&1; then
     info "could not mint the front-door token; Claude Code keeps the recovery bundle"
@@ -932,9 +1463,8 @@ fi
 case "$status" in
   0) printf '%s\n' 'registered with Claude Desktop'; exit 0 ;;
   1)
-    printf '%s\n' 'the generated Claude Desktop entry named no server; skipped'
-    if [ "$#" -eq 0 ]; then exit 0; fi
-    exit 1
+    diagnostic='the generated Claude Desktop entry named no server; skipped'
+    if [ "$#" -eq 0 ]; then printf '%s\n' "$diagnostic"; exit 0; fi
     ;;
   2) diagnostic='The Claude Desktop merge helper received incorrect arguments.' ;;
   3) diagnostic='The Claude Desktop merge helper could not read or write a required file.' ;;
@@ -1024,6 +1554,7 @@ register_clients() {
   fi
 
   if [ -d "$HOME/Library/Application Support/Claude" ] && [ -x "$BUNDLE_DIR/write-claude-desktop-config.sh" ]; then
+    if [ "${PLATFORM_OS:-}" = macos ]; then prepare_colima_bundle "$BUNDLE_DIR"; fi
     _dcfg="$HOME/Library/Application Support/Claude/claude_desktop_config.json"
     # The bundle's writer exits 0 having written a snippet *inside the bundle*; it never merges
     # into the user's config. So generate the snippet, then merge it here, then read it back.
@@ -1060,10 +1591,13 @@ register_clients() {
 # The front door is three files: the `datacore` dispatcher and the two lib scripts it execs for
 # `provider` and `worker`. Installing only the dispatcher leaves those verbs dead, so place all
 # three. Prefer siblings of this script (local run / dev); otherwise take them from the release.
-CLI_FILES="datacore lib/provider.sh lib/worker.sh lib/project.sh lib/report.sh lib/connect.sh lib/uninstall.sh lib/uninstall-desktop-entry.py lib/install-desktop-entry.py"
+CLI_FILES="datacore lib/provider.sh lib/worker.sh lib/project.sh lib/report.sh lib/connect.sh lib/uninstall.sh lib/uninstall-desktop-entry.py lib/install-desktop-entry.py lib/update-recovery.sh lib/colima.sh"
 
 install_command() {
   mkdir -p "$BIN_DIR/lib"
+  # A failed fix-forward download must leave the installed recovery command usable.
+  CLI_STAGE=$(mktemp -d "$BIN_DIR/.cli-XXXXXXXX")
+  mkdir "$CLI_STAGE/lib"
   if [ "$VERSION" = latest ]; then _rel="$RELEASE_BASE/latest/download"
   else _rel="$RELEASE_BASE/download/$VERSION"; fi
 
@@ -1078,38 +1612,53 @@ install_command() {
     # Under `curl | sh` there is no script file: $0 is "sh", so dirname gives the user's CWD and a
     # stray file of the same name there would be installed. Only trust a sibling when $0 is a file.
     if [ -n "$SELF_DIR" ] && [ -f "$SELF_DIR/$_f" ]; then
-      cp "$SELF_DIR/$_f" "$BIN_DIR/$_f"
+      cp "$SELF_DIR/$_f" "$CLI_STAGE/$_f"
       continue
     fi
     _name=$(basename "$_f")
     _url="$_rel/$_name"
     _want=$(grep " $_name\$" "${SUMS_FILE:-/dev/null}" 2>/dev/null | head -1 | cut -d' ' -f1 || true)
     if [ -z "$_want" ]; then
-      case "$_name" in
-        datacore|worker.sh|install-desktop-entry.py)
+      case "$_name:${PLATFORM_OS:-}" in
+        datacore:*|worker.sh:*|install-desktop-entry.py:*|colima.sh:macos)
           die "this release does not include $_name, which the installer needs"
           ;;
-        *)
-          _missing="${_missing:+$_missing, }$_name"
-          continue
-          ;;
       esac
+      _missing="${_missing:+$_missing, }$_name"
+      continue
     fi
-    if ! fetch "$_url" "$BIN_DIR/$_f"; then
-      rm -f "$BIN_DIR/$_f"
+    if ! fetch "$_url" "$CLI_STAGE/$_f"; then
       die "Could not download $_name from $_url." \
           "This release carries it, so the download failed: check your network or try again in a few minutes."
     fi
-    _got=$(sha256_of "$BIN_DIR/$_f")
+    _got=$(sha256_of "$CLI_STAGE/$_f")
     if [ "$_want" != "$_got" ]; then
-      rm -f "$BIN_DIR/$_f"
       die "Checksum mismatch on $_name — refusing to install." \
           "expected $_want" \
           "actual   $_got"
     fi
     _downloaded=1
   done
-  chmod +x "$BIN_DIR/datacore"
+  chmod +x "$CLI_STAGE/datacore"
+  if [ "${PLATFORM_OS:-}" = macos ]; then
+    ( . "$CLI_STAGE/lib/colima.sh" && command -v docker_desktop_probe_targets >/dev/null 2>&1 &&
+      command -v desktop_socket_identity >/dev/null 2>&1 ) ||
+      die "[update_recovery_unavailable] This release must ship the current Colima helper."
+  fi
+  if [ -e "${UPDATE_STATE:-}" ] || [ -L "${UPDATE_STATE:-}" ] ||
+     { [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; }; then
+    [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
+      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v require_update_state_v2 >/dev/null 2>&1 &&
+        { [ "${PLATFORM_OS:-}" != macos ] || command -v require_update_launch_runtime >/dev/null 2>&1; } ) &&
+      DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
+        grep -qF '[--restore-backup]' ||
+      die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
+  fi
+  for _f in $CLI_FILES; do
+    if [ -f "$CLI_STAGE/$_f" ]; then mv -f "$CLI_STAGE/$_f" "$BIN_DIR/$_f"; fi
+  done
+  rmdir "$CLI_STAGE/lib" "$CLI_STAGE"
+  CLI_STAGE=''
   write_desktop_registration_command
 
   if [ "$_downloaded" = 1 ]; then info "downloaded the datacore command from the release"; fi
@@ -1127,27 +1676,32 @@ install_command() {
 
 # ---------------------------------------------------------------- 7. autostart at login
 #
-# Without this, Datacore only runs when the user remembers to start it — and an AI client launched
-# while it is down cannot reach the MCP server for that entire session, with no way to recover but
-# restarting the client. So autostart is the default, not an extra.
-#
 # The bundle ships a launchd agent, but its plist hardcodes a PATH of homebrew and system
 # directories. Every bundle script is `exec bun`, and a machine that had no bun got a private copy
 # in $BIN_DIR, which is on none of those paths — so the agent would fail at every login with
 # "exec: bun: not found". Install it, then prepend the directories that actually hold bun and the
 # worker CLIs.
 install_login_agent() {
+  check_recovery_pending
   [ "${DATACORE_SKIP_LOGIN_AGENT:-0}" = 1 ] && { info "autostart skipped (DATACORE_SKIP_LOGIN_AGENT)"; return 0; }
   if [ "$PLATFORM_OS" != macos ]; then
     info "autostart at login is macOS-only here; start it yourself with: datacore start"
     return 0
   fi
-  _agent="$BUNDLE_DIR/install-macos-login-agent.sh"
+  _installed_bundle=$(CDPATH= cd -P "$INSTALL_ROOT/current" && pwd -P) ||
+    die "Could not resolve the installed bundle through $INSTALL_ROOT/current."
+  if ! launcher_supports_colima "$_installed_bundle"; then
+    # Update completion has already reported why its saved agent stayed off.
+    if [ -z "${PREVIOUS_DIR:-}" ]; then colima_login_off; fi
+    return 0
+  fi
+  prepare_colima_bundle "$_installed_bundle"
+  _agent="$_installed_bundle/install-macos-login-agent.sh"
   [ -x "$_agent" ] || { info "this bundle ships no login agent; start with: datacore start"; return 0; }
 
   _plist="$HOME/Library/LaunchAgents/com.datacore.local-edition.plist"
   _alog="${TMPDIR:-/tmp}/datacore-login-agent.$$.log"
-  if ! ( cd "$BUNDLE_DIR" && "$_agent" ) >"$_alog" 2>&1; then
+  if ! (cd "$_installed_bundle" && DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$_agent") >"$_alog" 2>&1; then
     warn "could not install the login agent; start Datacore yourself with: datacore start"
     info "$(tail -2 "$_alog" | tr '\n' ' ')"
     rm -f "$_alog"; return 0
@@ -1184,6 +1738,7 @@ install_login_agent() {
   _uid=$(id -u)
   if launchctl print "gui/$_uid/com.datacore.local-edition" >/dev/null 2>&1 ||
      launchctl list 2>/dev/null | grep -q 'com\.datacore\.local-edition'; then
+    rm -f "$INSTALL_ROOT/.update-suspended-login-agent.plist"
     ok "starts automatically at login (remove it with: datacore uninstall)"
   else
     warn "the login agent is not registered, so Datacore will not start at login"
@@ -1259,22 +1814,106 @@ EOF
 # ---------------------------------------------------------------- main
 
 main() {
+  INSTALLER_CONFIRMED_NO_DESKTOP_STACK=0
+  case "$#:${1:-}" in
+    0:) ;;
+    1:--confirm-no-docker-desktop-stack) INSTALLER_CONFIRMED_NO_DESKTOP_STACK=1 ;;
+    *) die "Usage: sh install.sh [--confirm-no-docker-desktop-stack]" ;;
+  esac
   say ""; say "${B}Installing Datacore${R}"
   step "Checking your machine";      detect_platform
-  step "Downloading";                download_and_verify
-  step "Preparing the runtime";     ensure_container_runtime; ensure_bun
+  _requested_bundle=''
+  _mac_bun_ready=0
+  if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
+    lock_install
+    require_consistent_bundle_env "$INSTALL_ROOT/current/.env"
+    require_consistent_pending_bundle_envs
+    # A pending transaction may have been created by a helper without the
+    # Desktop, dotenv and launcher checks. Upgrade it before invoking any bundle.
+    if [ "${PLATFORM_OS:-}" = macos ] && ! (
+      [ -f "$COLIMA_LIB" ] && . "$COLIMA_LIB" && command -v select_colima_target >/dev/null 2>&1 &&
+        command -v docker_desktop_probe_targets >/dev/null 2>&1 &&
+        command -v desktop_socket_identity >/dev/null 2>&1 &&
+        [ -f "$BIN_DIR/lib/update-recovery.sh" ] && . "$BIN_DIR/lib/update-recovery.sh" &&
+        command -v require_update_launch_runtime >/dev/null 2>&1
+    ); then
+      step "Downloading";             download_and_verify
+      _requested_bundle=$BUNDLE_DIR
+      step "Installing the command";  install_command
+    fi
+    if [ "$PLATFORM_OS" = macos ]; then
+      ensure_bun
+      _mac_bun_ready=1
+    fi
+    step "Checking the update runtime"
+    prepare_pending_update
+  fi
+  if [ -z "$_requested_bundle" ]; then
+    step "Downloading";              download_and_verify
+  else
+    BUNDLE_DIR=$_requested_bundle
+  fi
+  if [ -z "$INSTALL_LOCK" ]; then
+    lock_install
+    check_recovery_pending
+  fi
+  resolve_previous_bundle
+  if [ -n "$PREVIOUS_DIR" ]; then require_consistent_bundle_env "$PREVIOUS_DIR/.env"; fi
+  require_fix_forward_version
+  if [ -z "$PREVIOUS_DIR" ]; then
+    backup_before_update
+    if [ "$PLATFORM_OS" != macos ]; then
+      step "Preparing the runtime";   ensure_container_runtime
+      ensure_bun
+    fi
+  fi
   step "Staging";                    stage_bundle
+  require_consistent_bundle_env "$BUNDLE_DIR/.env"
   step "Licence";                    accept_eula
-  step "Installing the command";     install_command
+  if [ -z "$_requested_bundle" ]; then
+    step "Installing the command";   install_command
+  fi
+  if [ "${PLATFORM_OS:-}" = macos ]; then . "$COLIMA_LIB"; fi
+  if [ -n "$PREVIOUS_DIR" ] && [ "${DATACORE_SKIP_START:-0}" = 1 ]; then
+    info "Staged $BUNDLE_DIR. The previous version remains selected. Run datacore update to activate a new bundle."
+    return
+  fi
+  if [ "$PLATFORM_OS" = macos ] && [ "$_mac_bun_ready" = 0 ]; then ensure_bun; fi
+  if [ -z "$PREVIOUS_DIR" ] && [ "$PLATFORM_OS" = macos ]; then
+    prepare_colima_bundle "$BUNDLE_DIR"
+    step "Preparing the runtime";     ensure_container_runtime
+  fi
+  if [ -n "$PREVIOUS_DIR" ]; then
+    RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
+    [ -f "$RECOVERY_LIB" ] || die "[update_recovery_unavailable] The recovery helper is missing."
+    . "$RECOVERY_LIB"
+    command -v require_update_state_v2 >/dev/null 2>&1 ||
+      die "[update_recovery_unavailable] This release ships an incompatible recovery helper."
+    step "Checking the previous stack's runtime"
+    prepare_previous_runtime
+    if [ "$PLATFORM_OS" != macos ]; then ensure_bun; fi
+    _startup_support=$(mktemp "$BIN_DIR/lib/.update-startup.XXXXXXXX")
+    startup_gate_functions > "$_startup_support" &&
+      mv -f "$_startup_support" "$BIN_DIR/lib/update-startup.sh" ||
+      die "Could not install the update readiness checks."
+    sync_recovery_path "$BIN_DIR" recursive &&
+      sync_recovery_path "$BUNDLE_DIR" recursive &&
+      sync_recovery_path "$(dirname "$BUNDLE_DIR")" ||
+      die "Could not sync the staged bundle and recovery command."
+    backup_before_update
+  fi
   step "Configuring";                prepare_env
   if [ "${DATACORE_SKIP_START:-0}" = 1 ]; then
+    point_current_at "$BUNDLE_DIR"
     step "Starting"; info "skipped (DATACORE_SKIP_START)"; RUNTIME_URL="(not started)"
   else
     step "Starting"; start_stack
   fi
-  step "Workers";                    lean_workers
+  if [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
+    step "Finishing";                install_login_agent
+    step "Workers";                  lean_workers
+  fi
   step "Connecting your AI clients"; register_clients
-  step "Finishing";                  install_login_agent
 
   summarise_projects
   print_summary

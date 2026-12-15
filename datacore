@@ -7,6 +7,7 @@
 #   DATACORE_INSTALL_ROOT   where versions are kept (default: ~/.datacore)
 
 set -eu
+unset INSTALLER_CONFIRMED_NO_DESKTOP_STACK
 
 # The installer places this script at <install root>/bin/datacore, so our own location is the
 # install we belong to. Trust it over a guess at $HOME: an install with a custom
@@ -22,6 +23,7 @@ elif [ -n "$_SELF_DIR" ] && { [ -d "$_SELF_DIR/../versions" ] || [ -e "$_SELF_DI
 else
   ROOT="$HOME/.datacore"
 fi
+case "$ROOT" in /*) ;; *) ROOT="$PWD/$ROOT" ;; esac
 C="$ROOT/current"
 
 # Every lib script resolves its own paths from this, so export the root we just resolved rather
@@ -33,7 +35,7 @@ DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
 # it to "datacore-local". An install created with a different project name would otherwise have its
 # containers started under one name and stopped, inspected and upgraded under another.
 if [ -z "${DATACORE_LOCAL_COMPOSE_PROJECT:-}" ] && [ -f "$C/.env" ]; then
-  _proj=$(grep '^COMPOSE_PROJECT_NAME=' "$C/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)
+  _proj=$(grep -E '^(DATACORE_LOCAL_COMPOSE_PROJECT|COMPOSE_PROJECT_NAME)=' "$C/.env" 2>/dev/null | head -1 | cut -d= -f2- || true)
   if [ -n "$_proj" ]; then DATACORE_LOCAL_COMPOSE_PROJECT="$_proj"; export DATACORE_LOCAL_COMPOSE_PROJECT; fi
 fi
 
@@ -59,6 +61,36 @@ not_yet() {
   exit 2
 }
 
+require_no_recovery() {
+  if [ -e "$ROOT/.pre-update-backup" ] || [ -L "$ROOT/.pre-update-backup" ]; then
+    die "[rollback_recovery_pending] An interrupted Datacore update requires recovery." \
+      "Run: datacore recover"
+  fi
+}
+
+with_install_lock() (
+  _operation=$1; shift
+  case "$_operation" in recover|stop) ;; *) require_no_recovery ;; esac
+  if [ -d "$ROOT" ]; then
+    _lock="$ROOT/.install-lock"
+    mkdir "$_lock" 2>/dev/null ||
+      die "[install_busy] Another command is using $ROOT." \
+        "If an interrupted command left the lock behind, wait for it and its helpers to exit, then remove $_lock with rmdir and retry."
+    trap 'if [ -d "$_lock" ]; then rmdir "$_lock"; fi' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+  fi
+  case "$_operation" in recover|stop) ;; *) require_no_recovery ;; esac
+  _config_lib="$_SELF_DIR/lib/colima.sh"
+  if [ -f "$_config_lib" ]; then
+    . "$_config_lib"
+    if command -v require_consistent_bundle_env >/dev/null 2>&1; then
+      require_consistent_bundle_env "$C/.env"
+    fi
+  fi
+  ( "$@" )
+)
+
 run_lib_script() {
   # Locate the lib/ directory relative to this script, then exec the named file. Capture the name
   # before shifting it away, or the "not found" message reports the first argument instead.
@@ -72,12 +104,19 @@ run_lib_script() {
 
 run_installer() {
   command -v curl >/dev/null 2>&1 || die "curl is needed to fetch the installer."
-  [ $# -eq 0 ] || die "datacore update takes no arguments."
+  case "$#:${1:-}" in
+    0:|1:--confirm-no-docker-desktop-stack) ;;
+    *) die "Usage: datacore update [--confirm-no-docker-desktop-stack]" ;;
+  esac
   DATACORE_INSTALL_ROOT="$ROOT"; export DATACORE_INSTALL_ROOT
   printf 'Fetching the installer from %s\n\n' "$INSTALLER_URL"
   _tmp=$(mktemp) || die "Could not create a temporary file."
   curl -fsSL --retry 3 -o "$_tmp" "$INSTALLER_URL" || { rm -f "$_tmp"; die "Could not download the installer from $INSTALLER_URL"; }
-  if sh "$_tmp"; then _status=0; else _status=$?; fi
+  if [ -e "$ROOT/.pre-update-backup" ] || [ -L "$ROOT/.pre-update-backup" ]; then
+    DATACORE_VERSION="${DATACORE_VERSION:-latest}"
+    export DATACORE_VERSION
+  fi
+  if sh "$_tmp" "$@"; then _status=0; else _status=$?; fi
   rm -f "$_tmp"
   exit "$_status"
 }
@@ -91,6 +130,46 @@ run_bundle_script() {
     die "$script is missing from $ver. Re-run the installer, or upgrade: datacore update"
   fi
   exec "$C/$script" "$@"
+}
+
+with_colima() {
+  _colima_mode=$1; shift
+  if [ "$(uname -s)" = Darwin ]; then
+    _colima_lib="$_SELF_DIR/lib/colima.sh"
+    if [ ! -f "$_colima_lib" ]; then
+      [ "$_colima_mode" = remove ] ||
+        die "The Colima helper is missing. Re-run the installer to restore it."
+    elif . "$_colima_lib" && _saved_project=$(read_colima_bundle_project "$C"); then
+      if [ -n "$_saved_project" ]; then export_colima_project "$_saved_project"; fi
+      case "$_colima_mode" in
+        start)
+          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" "$ROOT" || exit 1
+          ensure_colima_runtime
+          require_no_desktop_stack "${DATACORE_LOCAL_COMPOSE_PROJECT:-datacore-local}" "$ROOT" || exit 1 ;;
+        remove)
+          if _pinned_host=$(select_colima_target && colima_reachable && printf '%s\n' "$DOCKER_HOST"); then
+            unset DOCKER_CONTEXT
+            DOCKER_HOST=$_pinned_host; export DOCKER_HOST
+          else
+            export DATACORE_CONNECT_SKIP_REVOKE=1
+          fi ;;
+        *) require_colima_runtime ;;
+      esac
+      "$@"
+      return
+    elif [ "$_colima_mode" != remove ]; then
+      exit 1
+    fi
+    export DATACORE_CONNECT_SKIP_REVOKE=1
+  fi
+  "$@"
+}
+
+start_stack() {
+  if [ "${1:-}" = --confirm-no-docker-desktop-stack ]; then
+    shift
+  fi
+  with_colima start run_bundle_script start start-datacore-local.sh "$@"
 }
 
 # ---------------------------------------------------------------- usage
@@ -115,7 +194,8 @@ Data:
   restore     restore from a backup
 
 Lifecycle:
-  update      fetch the latest release and upgrade in place, rolling back on failure
+  update      upgrade in place or retry a failed update
+  recover     recover an interrupted update [--restore-backup]
   uninstall   remove containers, AI client entries, the login agent and the install
               (--purge-data also deletes your data, --purge-images the loaded images)
 
@@ -143,11 +223,11 @@ verb="${1:-}"
 case "$verb" in
   ''|-h|--help) usage ;;
 
-  status)    run_bundle_script status    status-datacore-local.sh    "$@" ;;
-  doctor)    run_bundle_script doctor    doctor.sh                   "$@" ;;
-  logs)      run_bundle_script logs      tail-datacore-local.sh      "$@" ;;
-  start)     run_bundle_script start     start-datacore-local.sh     "$@" ;;
-  stop)      run_bundle_script stop      stop-datacore-local.sh      "$@" ;;
+  status)    with_colima pin run_bundle_script status status-datacore-local.sh "$@" ;;
+  doctor)    with_colima pin run_bundle_script doctor doctor.sh "$@" ;;
+  logs)      with_colima pin run_bundle_script logs tail-datacore-local.sh "$@" ;;
+  start)     with_install_lock start start_stack "$@" ;;
+  stop)      with_install_lock stop with_colima pin run_bundle_script stop stop-datacore-local.sh "$@" ;;
   backup)
     case "${1:-}" in
       -h|--help)
@@ -162,7 +242,7 @@ EOF
         exit 0
         ;;
     esac
-    run_bundle_script backup    backup-datacore-local.sh    "$@"
+    with_install_lock backup with_colima start run_bundle_script backup backup-datacore-local.sh "$@"
     ;;
   restore)
     case "${1:-}" in
@@ -173,17 +253,39 @@ EOF
         exit 0
         ;;
     esac
-    run_bundle_script restore   restore-datacore-local.sh   "$@"
+    with_install_lock restore with_colima start run_bundle_script restore restore-datacore-local.sh "$@"
     ;;
   update)    run_installer "$@" ;;
-  uninstall) run_lib_script uninstall.sh "$@" ;;
+  recover)
+    case "${1:-}" in
+      -h|--help) printf 'Usage: datacore recover [--restore-backup]\n'; exit 0 ;;
+    esac
+    with_install_lock recover run_lib_script update-recovery.sh "$@"
+    ;;
+  uninstall) with_install_lock uninstall with_colima pin run_lib_script uninstall.sh "$@" ;;
 
-  connect)  run_lib_script connect.sh "$@" ;;
+  connect)
+    case "${1:-}" in
+      ''|-*|help|list|serve) run_lib_script connect.sh "$@" ;;
+      remove) with_colima remove run_lib_script connect.sh "$@" ;;
+      *) with_colima pin run_lib_script connect.sh "$@" ;;
+    esac
+    ;;
   enable)   not_yet enable  "Workers are turned on with: datacore worker add" ;;
   provider) run_lib_script provider.sh "$@" ;;
-  worker)   run_lib_script worker.sh   "$@" ;;
+  worker)
+    case "${1:-}" in
+      add|remove|prune|sync) with_install_lock worker with_colima start run_lib_script worker.sh "$@" ;;
+      *) run_lib_script worker.sh "$@" ;;
+    esac
+    ;;
   report)   run_lib_script report.sh   "$@" ;;
-  project)  run_lib_script project.sh  "$@" ;;
+  project)
+    case "${1:-}" in
+      link|unlink) with_install_lock project run_lib_script project.sh "$@" ;;
+      *) run_lib_script project.sh "$@" ;;
+    esac
+    ;;
 
   *) printf 'Unknown command: %s\n' "$verb" >&2; exit 2 ;;
 esac
