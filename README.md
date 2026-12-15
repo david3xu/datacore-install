@@ -8,65 +8,67 @@ This repository holds the installer and documentation. **It contains no Datacore
 ## Install
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh &&
+curl -fsSLO https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.97/install.sh &&
 sh install.sh
 ```
 
 Downloading first lets the installer ask you to accept the licence in your terminal. You can
 inspect it with `less install.sh` before running it.
 
-The URL pins the Datacore installer and payload release. Docker, an existing Bun installation and
-other host tools are prerequisites outside that pin. To track the newest Datacore release instead,
-set `DATACORE_VERSION=latest` when running the installer.
+The URL pins the Datacore installer and bundle. Host tools are versioned separately.
+Set `DATACORE_VERSION=latest` when running the installer to track the newest Datacore release.
 
 For unattended installation, read the [licence terms](EULA.md) first. If you accept them, set the
 acceptance explicitly before piping the installer:
 
 ```bash
 export DATACORE_ACCEPT_EULA=1
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.97/install.sh | sh
 ```
 
-## Upgrade from 0.1.95
+## What's new in 0.1.97
 
-1. Set `install_root` to the absolute path of the install you are updating
-   (`$HOME/.datacore` for the default install). Run
-   `DATACORE_INSTALL_ROOT="$install_root" datacore backup` and confirm it
-   succeeds. The 0.1.95 archive omits Coordinator configuration. While
-   `current` still points to 0.1.95, print only the data directory setting
-   from the bundle's `.env` with
-   `grep '^DATACORE_HOME=' "$install_root/current/.env"`. Save a private copy
-   of `coordinator/` under the directory shown, including `executors.json`
-   and `dispatch-filter.json`. Also save the bundle's `generated/coordinator.env`.
-2. On macOS, enter the 0.1.95 bundle with `cd -P "$install_root/current"`.
-   Run `./stop-host-worker-bridge.sh` and confirm the bridge listener has
-   stopped before updating.
-3. Once the public installer points to `v0.1.96`, run
-   `DATACORE_INSTALL_ROOT="$install_root" datacore update`.
-4. After 0.1.96 is running, enter `current` under the same root you updated
-   with `cd -P "$install_root/current"`. Run
-   `./datacore dispatch status` to see `held (<reason>)`. When ready to resume
-   dispatch for a project, run `./datacore dispatch release --only-project <id>`
-   there.
+On macOS, Local Edition runs on Colima only. Startup and updates check other detected Docker
+daemons for Datacore containers, including stopped containers and containers that mount any part
+of the Datacore PostgreSQL data directory. The macOS bundle preserves the saved Compose project
+name and enforces [strict `.env` rules](#macos-bundle-configuration).
 
-If the startup step fails during the update, the installer automatically rolls
-back to 0.1.95. Dispatch stays held, with saved scope and VM-only
-exclusions preserved. On macOS, the 0.1.95 bridge stays stopped. If you return
-to 0.1.95 and need the bridge, run `./start-host-worker-bridge.sh` from that
-bundle.
+Updates take a verified snapshot before launching the candidate. If the candidate may have started
+before an update fails, the installer holds starts and lets you fix forward with the existing
+database. Runtime adds durable run alarms and scopes worker context to the worker's launch.
+See the [v0.1.97 release notes](RELEASES/v0.1.97.md) for the installer changes.
 
-If the Claude Desktop config merge fails, `datacore update` exits with an
-error. It confirms that it promoted 0.1.96 and prints a recognized merge
-diagnostic or a generic message if the merge helper failed unexpectedly.
-The new version stays running with dispatch held. Fix the reported problem
-and [retry Claude Desktop registration](#retry-claude-desktop-registration).
+## Upgrade from 0.1.96
 
-In 0.1.96, durable receipts record when each worker run launches and ends
-(R-2, #95), and Runtime authorizes each worker launch once (B-2c, #98).
-Verdicts can include reported check results (R-3a, #99). See the
-[v0.1.96 release notes](RELEASES/v0.1.96.md) for the full list of changes.
+On macOS, use the default Colima profile. If Docker Desktop still has Datacore containers,
+including stopped ones, remove them while preserving your data and backups. Keep Desktop reachable
+so the installer can verify clearance. Follow the [Docker Desktop move guide](#move-an-existing-macos-install-from-docker-desktop-to-colima).
+
+Once 0.1.97 is published, run `datacore update`. If Docker Desktop is stopped and you have
+already verified that it has no Datacore containers, pass the clearance flag directly to the
+0.1.97 installer for this first update. The 0.1.96 CLI rejects the flag. Use the same
+`DATACORE_INSTALL_ROOT` if you set a custom install root.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.97/install.sh -o install.sh &&
+sh install.sh --confirm-no-docker-desktop-stack
+```
+
+With the updated CLI installed, use `datacore update --confirm-no-docker-desktop-stack` if you
+need the flag again.
+
+### Upgrade from 0.1.95
+
+Follow the same update procedure and keep the existing install root. On macOS, first set
+`install_root` to the absolute path of that installation, enter the bundle with
+`cd -P "$install_root/current"`, run `./stop-host-worker-bridge.sh`, and confirm the bridge
+listener has stopped. The stock 0.1.95 backup command omits Coordinator configuration. The 0.1.97
+installer includes it in the pre-update snapshot.
 
 ### Retry Claude Desktop registration
+
+If the Claude Desktop config merge fails after promotion, the installer reports the error and the
+promoted version. The new version stays running with dispatch held.
 
 After fixing the reported error, set `install_root` to the absolute path of
 the install you updated and run its retry command.
@@ -80,26 +82,24 @@ result from the helper's exit code. Restart Claude Desktop after the merge succe
 
 ## Update and recovery
 
-Starting with the 0.1.97 installer, an update checks free space, stops the previous stack, and
-snapshots its data and Coordinator configuration. The previous stack stays stopped as the
-candidate takes over. Same-version reinstalls use the same backup path. A fresh install with
-no data skips the backup. The installer keeps the three most recent pre-update archives under
-`<install-root>/backups/`, including the archive in use.
+The 0.1.97 installer checks free space, stops the previous stack, and snapshots its database and
+Coordinator configuration before launching the candidate. Same-version reinstalls use the same
+backup path. A fresh install with no data skips the backup. The installer keeps the three most
+recent pre-update archives under `<install-root>/backups/`, including the archive in use.
 
-On macOS an update uses the default Colima profile and checks Docker Desktop for running and
-stopped Datacore containers. On Colima, an empty list of running project containers counts as
-stopped, including after `docker compose down`. If the installer cannot verify the runtime,
-shutdown, or the backup, it holds starts and reports what to fix before running `datacore update`
-again. After a verified backup, a failure before the candidate launches
-can restart the previous version with its existing data. After a crash, `datacore recover` uses
-the recorded phase to restart the previous version, finish a committed update, or stop an
-uncommitted candidate.
-The installer considers an update committed once readiness passes, the bundle promotes `current`,
-and it records the candidate as the last good version.
+If the installer cannot verify runtime access, shutdown, or the backup, it holds starts and
+reports what to fix before running `datacore update` again. On Colima, an empty list of running
+project containers counts as stopped, including after `docker compose down`. After a verified
+backup, a failure before the candidate launches can restart the previous version with its existing
+data. After a crash, `datacore recover` uses the recorded phase to restart the previous version,
+finish a committed update, or stop an uncommitted candidate. The installer considers an update
+committed once readiness passes, the bundle promotes `current`, and the candidate is recorded as
+the last good version.
 
 If the candidate may have started, `[update_failed_after_start]` names the retained pre-update
 archive. The installer stops the candidate, keeps its data, and blocks ordinary start commands
-and the macOS login agent until recovery succeeds.
+and the macOS login agent until recovery succeeds. Runtime 0.1.96 cannot start against a database
+that has committed the 0.1.97 migrations.
 
 - `datacore update` retries with the same release or a newer one, using the existing database and
   keeping the original backup.
@@ -109,8 +109,8 @@ and the macOS login agent until recovery succeeds.
   with its container ownership. The installer starts the previous version, checks readiness,
   and then lifts the recovery hold. The archive is kept.
 
-With stock 0.1.95 and 0.1.96, keep the archive and retry with `datacore update`. Restoring the
-archive requires a newer installer or bundle with a compatible restore helper.
+Stock 0.1.95 and 0.1.96 lack the compatible restore helper. If you came from either stock release,
+keep the archive and retry with `datacore update`.
 
 After SIGKILL or power loss, the candidate can continue serving its migrated database until
 `datacore recover` or `datacore update` completes the update or puts it on hold. Writes accepted
@@ -135,14 +135,23 @@ account's home directory. If the socket is missing, run the Colima start command
 They ignore `DOCKER_CONTEXT` and reject a `DOCKER_HOST` pointing elsewhere. On **Linux**,
 use native Docker Engine.
 
-If `[bundle_docker_target_override]` appears, remove the named assignment from the bundle
-`.env` file shown in the error and retry. Keep `COMPOSE_PROJECT_NAME` and its value to preserve
-the stack's identity. If `[bundle_env_unparseable]` appears, fix the reported line. Use LF line
-endings, one uppercase `KEY=value` assignment per line and an optional `export ` prefix.
-If `[bundle_env_duplicate_key]` appears, keep exactly one assignment for the reported key.
-If `[bundle_env_project_conflict]` appears, make the reported project assignments agree.
-Keep the Compose project name used by the running stack. Find it with `docker compose ls`
-on Colima or in the container's `com.docker.compose.project` label.
+You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
+scripts run on Bun. If your machine has none, the installer puts a private copy in
+`~/.datacore/bin`.
+
+### macOS bundle configuration
+
+Use LF line endings in the bundle `.env` and one assignment per line. Use an uppercase ASCII
+key directly followed by `=`, with an optional `export ` prefix. If `[bundle_env_unparseable]`
+appears, fix the reported line.
+
+Remove `HOME`, all `DOCKER_*` assignments, and all `COMPOSE_*` assignments except
+`COMPOSE_PROJECT_NAME`. The installer reports forbidden keys as `[bundle_docker_target_override]`.
+Keep each key once to resolve `[bundle_env_duplicate_key]`. If `[bundle_env_project_conflict]`
+appears, make the values of `COMPOSE_PROJECT_NAME`, `DATACORE_LOCAL_COMPOSE_PROJECT`, and
+`DATACORE_COMPOSE_PROJECT` agree where those keys are set. Keep the saved `COMPOSE_PROJECT_NAME`
+so Compose continues to address the same stack. Find the name with `docker compose ls` on Colima
+or in the container's `com.docker.compose.project` label.
 
 ### Move an existing macOS install from Docker Desktop to Colima
 
@@ -168,20 +177,7 @@ containers, pass `--confirm-no-docker-desktop-stack` to record clearance and con
 The installer checks reachable sockets on every invocation, even with the marker or flag.
 A socket or probe error still blocks clearance.
 
-For the first update from 0.1.96, pass the flag directly to the updated installer. The 0.1.96 CLI
-rejects the flag. Once the updated installer is published, run this command with the same
-`DATACORE_INSTALL_ROOT` you used for the existing install if you set a custom root.
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/main/install.sh -o install.sh &&
-sh install.sh --confirm-no-docker-desktop-stack
-```
-
-With the updated CLI installed, use `datacore update --confirm-no-docker-desktop-stack`.
-
-You do **not** need Node, Bun, Python, or any AI CLI installed to get started. Datacore's own
-scripts run on bun; if your machine has none, the installer puts a private copy in
-`~/.datacore/bin` and changes nothing system-wide.
+For the [first update from 0.1.96](#upgrade-from-0196), pass the flag directly to the installer.
 
 ### Docker Desktop clearance on macOS
 
@@ -271,7 +267,7 @@ Nothing is hand-edited. You will not be asked to open a file in an editor.
 ## After installing
 
 ```
-✓ Datacore 0.1.96 is running
+✓ Datacore 0.1.97 is running
 
   Runtime    http://127.0.0.1:43123
   MCP        Claude Code
@@ -346,7 +342,7 @@ written and the install says so (`MCP  not registered`). Re-run the installer �
 reuses the installed bundle and registers every AI client it now finds:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.96/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.97/install.sh | sh
 ```
 
 Then restart the client and ask it *"what tasks do I have?"*. If it answers, the client connection
@@ -525,7 +521,7 @@ act on the right stack.
 | `datacore worker add <name>` | enable a worker CLI, family, or one exact model |
 | `datacore connect <name> [--model M]` | make any AI client a front door, with any model |
 | `datacore connect list` | the front doors connected, and the model each was given |
-| `datacore update` | upgrade in place or [fix forward](#update-and-recovery) after a failed update |
+| `datacore update [--confirm-no-docker-desktop-stack]` | upgrade in place or [fix forward](#update-and-recovery) after a failed update |
 | `datacore recover [--restore-backup]` | recover an interrupted update or explicitly restore the pre-update backup |
 | `datacore uninstall` | remove the containers, client entries, login agent and install |
 

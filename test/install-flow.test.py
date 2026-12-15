@@ -18,6 +18,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[1]
 INSTALL = (REPO / "install.sh").read_text()
+PINNED_VERSION = re.search(r'^PINNED_RELEASE="v([^"]+)"$', INSTALL, re.M)[1]
 WORKFLOW = (REPO / ".github/workflows/install.yml").read_text()
 FIXTURE_COLIMA = (REPO / "lib/colima.sh").read_text().replace(
     " /Applications/Docker.app /var/run/docker.sock",
@@ -1830,7 +1831,7 @@ main "$@"
                             for line in (self.home / "docker-routing").read_text().splitlines()))
         self.assertFalse((self.home / "desktop-probes").exists())
 
-    def prepare_desktop_merge(self, *, version="0.1.96", symlink_versions=False):
+    def prepare_desktop_merge(self, *, version=PINNED_VERSION, symlink_versions=False):
         root = self.home / "install"
         if symlink_versions:
             versions = self.home / "relocated bundles" / "versions"
@@ -1886,7 +1887,7 @@ register_clients
                 result = self.run_desktop_registration()
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(f"\n{diagnostic}\n", result.stderr)
-                self.assertIn("Datacore 0.1.96 was promoted.", result.stderr)
+                self.assertIn(f"Datacore {PINNED_VERSION} was promoted.", result.stderr)
                 self.assertNotIn(diagnostic, result.stdout)
                 self.assertNotIn("fixture-", result.stdout + result.stderr)
                 self.assertEqual((self.home / "install" / "current").resolve(), bundle.resolve())
