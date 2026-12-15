@@ -170,7 +170,7 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertIn("Runtime exception before checks", logs[0].read_text())
 
-    def prepare_upgrade(self, previous_version="0.1.96", candidate_version="0.1.97"):
+    def prepare_upgrade(self, previous_version="0.1.96", candidate_version=PINNED_VERSION):
         colima_socket = self.home / ".colima/default/docker.sock"
         colima_socket.parent.mkdir(parents=True)
         colima_socket.touch()
@@ -894,7 +894,7 @@ class InstallFlowTests(unittest.TestCase):
 
     def test_retry_fixes_forward_using_existing_data_and_original_backup(self):
         fixture = self.prepare_upgrade()
-        root, _, _, data, _ = fixture
+        root, _, target, data, _ = fixture
         archive = self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING), fixture)
         original = archive.read_bytes()
         (data / "postgres/ledger").write_text("008 plus acknowledged writes\n")
@@ -902,7 +902,7 @@ class InstallFlowTests(unittest.TestCase):
         dispatch.write_text("operator hold after failure\n")
         failed_retry = self.run_transactional_startup(fixture, MISSING_CLI, "export FAIL_BEFORE_START=1")
         self.assertIn("[update_failed_after_start]", failed_retry.stderr)
-        failed_bundle = (root / "versions/datacore-local-edition-0.1.97").resolve()
+        failed_bundle = (root / "versions" / target.name).resolve()
         self.assertEqual((root / ".pre-update-backup").read_text().splitlines()[2], str(failed_bundle))
         result = self.run_transactional_startup(fixture, MISSING_CLI)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
