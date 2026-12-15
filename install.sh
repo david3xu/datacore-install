@@ -309,7 +309,7 @@ stage_bundle() {
   if [ ! -f "$_prior/.env" ] && [ -f "$DATA_HOME/.last-good-bundle" ]; then
     IFS= read -r _prior < "$DATA_HOME/.last-good-bundle" || true
   fi
-  if [ -z "$UPDATE_RETRY_FLOOR" ] && [ -f "$_prior/.env" ]; then PREVIOUS_DIR=$(cd "$_prior" && pwd -P); fi
+  if [ -z "$PREVIOUS_DIR" ] && [ -f "$_prior/.env" ]; then PREVIOUS_DIR=$(cd "$_prior" && pwd -P); fi
   mkdir -p "$INSTALL_ROOT/versions"
   # Reinstalling or returning to a previously staged version must preserve the prior bundle.
   _stage=$(mktemp -d "$INSTALL_ROOT/versions/.stage-XXXXXXXX")
@@ -336,6 +336,9 @@ prepare_pending_update() {
   RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
   [ -f "$RECOVERY_LIB" ] || check_recovery_pending
   . "$RECOVERY_LIB"
+  command -v bind_update_runtime >/dev/null 2>&1 ||
+    die "[rollback_state_invalid] The installed recovery helper cannot verify the original Docker daemon." \
+      "Keep the recovery marker and backup for inspection."
   require_update_state
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   case "$UPDATE_PHASE" in
@@ -351,8 +354,8 @@ prepare_pending_update() {
       die "[update_restore_pending] Finish the selected restore with: datacore recover --restore-backup"
       ;;
     *)
-      resume_update
-      PREVIOUS_DIR=''
+      resume_update update
+      if ! update_pending; then PREVIOUS_DIR=''; fi
       PRE_UPDATE_BACKUP=''
       BACKUP_DIGEST=''
       ;;
@@ -415,6 +418,7 @@ prune_pre_update_backups() {
 
 backup_before_update() {
   if [ -n "$UPDATE_RETRY_FLOOR" ]; then
+    require_update_runtime
     info "Retrying with existing data. Pre-update backup: $PRE_UPDATE_BACKUP"
     return 0
   fi
@@ -446,6 +450,7 @@ backup_before_update() {
     return 0
   fi
 
+  if [ -n "${UPDATE_DOCKER_ID:-}" ]; then require_update_runtime; else record_update_runtime; fi
   _backup_root="$INSTALL_ROOT/backups"
   mkdir -p "$DATA_HOME" || die "[update_backup_failed] Could not prepare $DATA_HOME."
   DATA_HOME=$(cd -P "$DATA_HOME" && pwd -P) || die "[update_backup_failed] Could not resolve the data directory."
@@ -485,8 +490,11 @@ backup_before_update() {
   # The marker also lets recover repair an interruption during agent suspension.
   suspend_update_login_agent ||
     recovery_failed update_login_agent_failed "Could not disarm the macOS login agent."
+  require_update_runtime
   stop_update_stack "$PREVIOUS_DIR" >> "$RECOVERY_LOG" 2>&1 ||
     recovery_failed update_backup_failed "Could not stop the previous stack for the pre-update backup."
+  list_running_update_containers && [ -z "$_running" ] ||
+    recovery_failed update_backup_failed "Could not confirm that the previous stack stopped for the pre-update backup."
   _has_database=0
   if [ -e "$DATA_HOME/postgres" ] || [ -L "$DATA_HOME/postgres" ]; then
     _has_database=1
@@ -711,6 +719,8 @@ prepare_upgrade_guard() {
 #!/bin/sh
 set -eu
 
+die() { printf '%s\n' "$@" >&2; exit 1; }
+
 guard_start() {
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -736,6 +746,7 @@ guard_start() {
   done
   . "$RECOVERY_LIB"
   read_update_state || exit 1
+  require_update_runtime
   _candidate_home=$(update_env_value "$UPDATE_CANDIDATE/.env" DATACORE_HOME)
   case "$_candidate_home" in /*) ;; *) exit 1 ;; esac
   if [ "$(cd -P "$_candidate_home" && pwd -P)" != "$DATA_HOME" ]; then
@@ -797,6 +808,7 @@ start_stack() {
   _gate_passed="$TMP/startup-gate-passed"
   _start_path=$PATH
   if [ -n "$PREVIOUS_DIR" ]; then
+    require_update_runtime
     prepare_upgrade_guard
     _start_path="$TMP/update-bin:$PATH"
   fi
@@ -1447,7 +1459,7 @@ install_command() {
   chmod +x "$CLI_STAGE/datacore"
   if [ -n "${PREVIOUS_DIR:-}" ] && [ "${DATACORE_SKIP_START:-0}" != 1 ]; then
     [ -f "$CLI_STAGE/lib/update-recovery.sh" ] &&
-      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v update_bundle_data_home >/dev/null 2>&1 ) &&
+      ( . "$CLI_STAGE/lib/update-recovery.sh" && command -v bind_update_runtime >/dev/null 2>&1 ) &&
       DATACORE_INSTALL_ROOT="$INSTALL_ROOT" "$CLI_STAGE/datacore" recover --help 2>/dev/null |
         grep -qF '[--restore-backup]' ||
       die "[update_recovery_unavailable] This release must ship a compatible recovery helper and its datacore command before updating existing data."
@@ -1612,14 +1624,14 @@ main() {
   step "Checking your machine";      detect_platform
   if [ -e "$UPDATE_STATE" ] || [ -L "$UPDATE_STATE" ]; then
     lock_install
-    step "Preparing the runtime";   ensure_container_runtime
+    step "Checking the recorded runtime"
     prepare_pending_update
   fi
   step "Downloading";                download_and_verify
   if [ -z "$INSTALL_LOCK" ]; then
     lock_install
-    step "Preparing the runtime";   ensure_container_runtime
     check_recovery_pending
+    step "Preparing the runtime";   ensure_container_runtime
   fi
   require_fix_forward_version
   ensure_bun
@@ -1634,7 +1646,7 @@ main() {
     RECOVERY_LIB="$BIN_DIR/lib/update-recovery.sh"
     [ -f "$RECOVERY_LIB" ] || die "[update_recovery_unavailable] The recovery helper is missing."
     . "$RECOVERY_LIB"
-    command -v hold_update_stack >/dev/null 2>&1 ||
+    command -v bind_update_runtime >/dev/null 2>&1 ||
       die "[update_recovery_unavailable] This release ships an incompatible recovery helper."
     _startup_support=$(mktemp "$BIN_DIR/lib/.update-startup.XXXXXXXX")
     startup_gate_functions > "$_startup_support" &&

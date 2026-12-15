@@ -221,9 +221,41 @@ class InstallFlowTests(unittest.TestCase):
             touch "$HOME/runtime-started"
         """)
         executable(self.home / "docker", """
-            if [ "${TEST_RUNTIME_DOWN:-0}" = 1 ] && [ ! -f "$HOME/runtime-started" ]; then exit 1; fi
+            context=${DOCKER_CONTEXT:-${TEST_DOCKER_CONTEXT:-default}}
+            if [ -z "${DOCKER_CONTEXT:-}" ] && [ -n "${DOCKER_HOST:-}" ]; then context=default; fi
+            endpoint_for() {
+                case "$1" in
+                  default) printf '%s\\n' "${DOCKER_HOST:-unix:///var/run/docker.sock}" ;;
+                  desktop-linux) printf '%s\\n' "${TEST_DESKTOP_ENDPOINT:-unix:///fixture/.docker/desktop/docker.sock}" ;;
+                  colima) printf '%s\\n' unix:///fixture/.colima/default/docker.sock ;;
+                  *) return 1 ;;
+                esac
+            }
+            case "$1:${2:-}" in
+              context:show) printf '%s\\n' "$context"; exit 0 ;;
+              context:inspect) test "$4:$5" = '--format:{{.Endpoints.docker.Host}}'; endpoint_for "$3"; exit $? ;;
+            esac
+            endpoint=$(endpoint_for "$context")
+            case "$endpoint" in
+              */.docker/desktop/*)
+                test "${TEST_DESKTOP_DOWN:-0}" = 0 || exit 1
+                daemon=${TEST_DESKTOP_DAEMON_ID:-desktop-daemon}
+                engine='Docker Desktop' ;;
+              */.colima/*)
+                test "${TEST_COLIMA_DOWN:-0}" = 0 || test -f "$HOME/runtime-started" || exit 1
+                daemon=colima-daemon
+                engine=Colima ;;
+              *) daemon=linux-daemon; engine=Linux ;;
+            esac
+            if [ "$1" != info ]; then printf '%s %s\\n' "$daemon" "$1" >> "$HOME/docker-actions"; fi
             case "$1" in
-              info|context) exit 0 ;;
+              info)
+                case "${3:-}" in
+                  '{{.ID}}') printf '%s\\n' "$daemon" ;;
+                  '{{.ID}}|{{.OperatingSystem}}') printf '%s|%s\\n' "$daemon" "$engine" ;;
+                  '{{.OperatingSystem}}/{{.Architecture}}') printf '%s/arm64\\n' "$engine" ;;
+                esac
+                exit 0 ;;
               image)
                 test "$2:$3" = 'inspect:postgres:fixture'
                 test "${POSTGRES_CACHE_MISS:-0}" = 0 || test -f "$HOME/postgres-loaded"
@@ -263,7 +295,8 @@ class InstallFlowTests(unittest.TestCase):
                 exit 0 ;;
               ps)
                 case "$*" in *label=com.docker.compose.project=datacore-local) ;; *) exit 92 ;; esac
-                if [ "$(cat "$HOME/stack-state")" = 'candidate running' ]; then echo candidate-container; fi
+                if [ "$daemon" = "${TEST_PROJECT_DAEMON:-$daemon}" ] &&
+                   [ "$(cat "$HOME/stack-state")" = 'candidate running' ]; then echo candidate-container; fi
                 exit 0 ;;
               stop)
                 test "$2" = candidate-container
@@ -488,6 +521,18 @@ class InstallFlowTests(unittest.TestCase):
         self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
         self.assertTrue(archive.exists())
 
+    def test_stock_0196_explicit_restore_rejection_names_update_retry(self):
+        fixture = self.prepare_upgrade("0.1.96")
+        legacy = "export LEGACY_RESTORE=1"
+        archive = self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, legacy), fixture,
+                                           can_restore=False)
+        result = self.run_recovery_cli("recover", "--restore-backup", setup=legacy)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[update_restore_unsupported]", result.stderr)
+        self.assertIn(f"Keep the pre-update backup: {archive.resolve()}", result.stderr)
+        self.assertIn("Retry the update with: datacore update", result.stderr)
+        self.assertNotIn("restore previous bundle", (self.home / "calls").read_text())
+
     def test_failed_update_is_held_when_tmpdir_symlink_changes(self):
         fixture = self.prepare_upgrade()
         physical_temp = self.home / "physical temp"
@@ -517,6 +562,44 @@ class InstallFlowTests(unittest.TestCase):
                 self.assertEqual((root / "current").resolve(), previous.resolve())
                 self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
                 self.assertFalse((root / ".pre-update-backup").exists())
+
+    def test_prelaunch_unhealthy_0196_can_fix_forward(self):
+        fixture = self.prepare_upgrade("0.1.96")
+        root, previous, target, data, _ = fixture
+        unhealthy = "export FAIL_PREVIOUS_READY=1 LEGACY_RESTORE=1"
+        result = self.run_transactional_startup(fixture, MISSING_CLI, unhealthy + " FAIL_BEFORE_START=1")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("[update_previous_unhealthy]", result.stderr)
+        marker = root / ".pre-update-backup"
+        self.assertEqual(marker.read_text().splitlines()[0], "previous-unhealthy")
+        self.assertEqual((data / "postgres/ledger").read_text(), "006\n")
+        self.assertEqual((root / "current").resolve(), previous.resolve())
+        recovered = self.run_recovery_cli("recover", setup=unhealthy)
+        self.assertEqual(recovered.returncode, 1, recovered.stdout + recovered.stderr)
+        self.assertIn("The previous version failed readiness checks", recovered.stderr)
+        self.assertIn("datacore update", recovered.stderr)
+        self.assertEqual(marker.read_text().splitlines()[0], "previous-unhealthy")
+
+        # A hard interruption during the previous startup can leave this phase behind.
+        marker.write_text(marker.read_text().replace("previous-unhealthy\n", "previous-starting\n", 1))
+        failed_download = self.run_transactional_startup(
+            fixture, MISSING_CLI, unhealthy + "\nfetch() { return 1; }", via_cli=True,
+        )
+        self.assertEqual(failed_download.returncode, 1, failed_download.stdout + failed_download.stderr)
+        self.assertIn("Continuing the update", failed_download.stdout)
+        self.assertIn("Downloading", failed_download.stdout)
+        self.assertEqual(marker.read_text().splitlines()[0], "previous-unhealthy")
+
+        calls = self.home / "calls"
+        previous_calls = calls.read_text().splitlines()
+        retried = self.run_transactional_startup(fixture, MISSING_CLI, unhealthy, via_cli=True)
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertEqual(calls.read_text().splitlines()[len(previous_calls):], [
+            "stop previous", "backup", "candidate start and migrate", "candidate doctor", "commit",
+        ])
+        self.assertTrue((root / "current").resolve().name.startswith(target.name + "-"))
+        self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
+        self.assertFalse(marker.exists())
 
     def test_download_verification_and_extraction_failures_leave_previous_running(self):
         for failure in ('fetch() { return 1; }', 'sha256_of() { echo mismatch; }',
@@ -882,26 +965,68 @@ class InstallFlowTests(unittest.TestCase):
             self.assertTrue(loaded.exists())
         self.assertEqual((self.home / "calls").read_text(), calls)
 
-    def test_update_and_recover_start_colima_before_processing_the_hold(self):
+    def test_update_and_recover_require_colima_before_processing_the_hold(self):
         fixture = self.prepare_upgrade()
-        self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING), fixture)
+        colima = "export TEST_PLATFORM=macos TEST_DOCKER_CONTEXT=colima"
+        self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING, colima), fixture)
         calls = self.home / "calls"
-        down = "export TEST_PLATFORM=macos TEST_RUNTIME_DOWN=1"
+        down = colima + " TEST_COLIMA_DOWN=1"
         start = calls.read_text().splitlines()
-        failed = self.run_recovery_cli("recover", setup=down + " FAIL_COLIMA=1")
+        failed = self.run_recovery_cli("recover", setup=down)
         self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
-        self.assertIn("Run 'colima start'", failed.stderr)
-        self.assertEqual(calls.read_text().splitlines()[len(start):], ["start colima"])
+        self.assertIn("[update_runtime_unavailable]", failed.stderr)
+        self.assertIn("Start Colima", failed.stderr)
+        self.assertIn("'colima start'", failed.stderr)
+        failed_update = self.run_transactional_startup(fixture, MISSING_CLI, down, via_cli=True)
+        self.assertEqual(failed_update.returncode, 1, failed_update.stdout + failed_update.stderr)
+        self.assertIn("[update_runtime_unavailable]", failed_update.stderr)
+        self.assertEqual(calls.read_text().splitlines(), start)
 
-        start = calls.read_text().splitlines()
-        self.assert_failure_hold(self.run_recovery_cli("recover", setup=down), fixture)
-        self.assertEqual(calls.read_text().splitlines()[len(start):], ["start colima", "stop candidate"])
+        self.assert_failure_hold(self.run_recovery_cli("recover", setup=colima), fixture)
+        self.assertEqual(calls.read_text().splitlines()[len(start):], ["stop candidate"])
 
-        (self.home / "runtime-started").unlink()
-        start = calls.read_text().splitlines()
-        result = self.run_transactional_startup(fixture, MISSING_CLI, down, via_cli=True)
+        result = self.run_transactional_startup(fixture, MISSING_CLI, colima, via_cli=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(calls.read_text().splitlines()[len(start):][:2], ["start colima", "stop candidate"])
+        self.assertNotIn("start colima", calls.read_text())
+
+    def test_update_and_recover_bind_to_original_docker_desktop_daemon(self):
+        fixture = self.prepare_upgrade()
+        root, _, _, data, _ = fixture
+        desktop = "export TEST_PLATFORM=macos TEST_DOCKER_CONTEXT=desktop-linux"
+        result = self.run_transactional_startup(fixture, MISSING_CLI, desktop + " CRASH_AT=candidate-launching")
+        self.assertEqual(result.returncode, -9, result.stderr)
+        (root / ".install-lock").rmdir()
+        marker = root / ".pre-update-backup"
+        state = marker.read_text()
+        self.assertEqual(state.splitlines()[8:], [
+            "desktop-linux", "unix:///fixture/.docker/desktop/docker.sock", "desktop-daemon", "Docker Desktop",
+        ])
+        calls = self.home / "calls"
+        actions = self.home / "docker-actions"
+        before = (calls.read_text(), actions.read_text())
+        colima = "export TEST_PLATFORM=macos DOCKER_CONTEXT=colima TEST_PROJECT_DAEMON=desktop-daemon"
+        for override in ("TEST_DESKTOP_DOWN=1", "TEST_DESKTOP_DAEMON_ID=replacement-daemon",
+                         "TEST_DESKTOP_ENDPOINT=unix:///fixture/.colima/default/docker.sock"):
+            with self.subTest(override=override):
+                setup = colima + " " + override
+                recovered = self.run_recovery_cli("recover", setup=setup)
+                retried = self.run_transactional_startup(fixture, MISSING_CLI, setup, via_cli=True)
+                for outcome in (recovered, retried):
+                    self.assertEqual(outcome.returncode, 1, outcome.stdout + outcome.stderr)
+                    self.assertIn("[update_runtime_unavailable]", outcome.stderr)
+                    self.assertIn("Start Docker Desktop", outcome.stderr)
+                self.assertEqual((calls.read_text(), actions.read_text()), before)
+                self.assertEqual(marker.read_text(), state)
+                self.assertEqual((self.home / "stack-state").read_text(), "candidate running\n")
+
+        retried = self.run_transactional_startup(
+            fixture, MISSING_CLI, colima + " FAIL_CANDIDATE_STOP=1", via_cli=True,
+        )
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertIn("stop candidate container", calls.read_text())
+        self.assertTrue(all(line.startswith("desktop-daemon ") for line in actions.read_text().splitlines()))
+        self.assertEqual((data / "postgres/ledger").read_text(), "008\n")
+        self.assertFalse(marker.exists())
 
     def test_recover_rearms_a_saved_login_plist_after_success(self):
         fixture = self.prepare_upgrade()

@@ -42,7 +42,8 @@ write_update_phase() (
   state_tmp=$(mktemp "$UPDATE_STATE.XXXXXXXX") || exit 1
   trap 'rm -f "$state_tmp"' EXIT
   printf '%s\n' "$1" "$PREVIOUS_DIR" "$BUNDLE_DIR" "$DATA_HOME" "$COMPOSE_PROJECT" \
-    "$PRE_UPDATE_BACKUP" "$BACKUP_DIGEST" > "$state_tmp" &&
+    "$PRE_UPDATE_BACKUP" "$BACKUP_DIGEST" docker-endpoint-v1 \
+    "$UPDATE_DOCKER_CONTEXT" "$UPDATE_DOCKER_ENDPOINT" "$UPDATE_DOCKER_ID" "$UPDATE_DOCKER_RUNTIME" > "$state_tmp" &&
     sync_recovery_path "$state_tmp" && mv -f "$state_tmp" "$UPDATE_STATE" &&
     sync_recovery_path "$INSTALL_ROOT"
 )
@@ -57,22 +58,79 @@ read_update_state() {
     IFS= read -r DATA_HOME &&
     IFS= read -r COMPOSE_PROJECT &&
     IFS= read -r PRE_UPDATE_BACKUP &&
-    IFS= read -r BACKUP_DIGEST
+    IFS= read -r BACKUP_DIGEST &&
+    IFS= read -r _state_format && [ "$_state_format" = docker-endpoint-v1 ] &&
+    IFS= read -r UPDATE_DOCKER_CONTEXT &&
+    IFS= read -r UPDATE_DOCKER_ENDPOINT &&
+    IFS= read -r UPDATE_DOCKER_ID &&
+    IFS= read -r UPDATE_DOCKER_RUNTIME
   } < "$UPDATE_STATE" || return 1
-  # A marker from the former whole-tree swap must never authorize a start or retry.
-  [ -z "$(sed -n '9p' "$UPDATE_STATE")" ] || return 1
   case "$UPDATE_PHASE" in
-    preparing|backup-taken|candidate-launching|candidate-ready|restoring|previous-starting|previous-restored) ;;
+    preparing|backup-taken|candidate-launching|candidate-ready|restoring|previous-starting|previous-unhealthy|previous-restored) ;;
     *) return 1 ;;
   esac
+  case "$UPDATE_DOCKER_RUNTIME" in Colima|'Docker Desktop'|'Docker Engine') ;; *) return 1 ;; esac
   case "$DATA_HOME" in /?*) ;; *) return 1 ;; esac
-  [ -n "$PREVIOUS_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ -n "$COMPOSE_PROJECT" ]
+  [ -n "$PREVIOUS_DIR" ] && [ -n "$BUNDLE_DIR" ] && [ -n "$COMPOSE_PROJECT" ] &&
+    [ -n "$UPDATE_DOCKER_CONTEXT" ] && [ -n "$UPDATE_DOCKER_ENDPOINT" ] && [ -n "$UPDATE_DOCKER_ID" ]
 }
 
 require_update_state() {
   read_update_state || die "[rollback_state_invalid] Could not use the recovery state at $UPDATE_STATE." \
-    "Keep the marker, archives and any recovery directories for inspection."
+    "The marker must include the original Docker daemon identity. Keep the marker and backup for inspection."
   DATACORE_LOCAL_COMPOSE_PROJECT="$COMPOSE_PROJECT"; export DATACORE_LOCAL_COMPOSE_PROJECT
+  bind_update_runtime
+}
+
+update_docker_endpoint() {
+  if [ "$1" = default ] && [ -n "${DOCKER_HOST:-}" ]; then
+    printf '%s\n' "$DOCKER_HOST"
+  else
+    docker context inspect "$1" --format '{{.Endpoints.docker.Host}}' 2>/dev/null
+  fi
+}
+
+record_update_runtime() {
+  UPDATE_DOCKER_CONTEXT=$(docker context show 2>/dev/null) && [ -n "$UPDATE_DOCKER_CONTEXT" ] &&
+    UPDATE_DOCKER_ENDPOINT=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ -n "$UPDATE_DOCKER_ENDPOINT" ] &&
+    _daemon_info=$(docker info --format '{{.ID}}|{{.OperatingSystem}}' 2>/dev/null) &&
+    [ -n "${_daemon_info%%|*}" ] ||
+    die "[update_runtime_unavailable] Could not identify the Docker daemon for this update." \
+      "Start the Docker runtime for this install and retry with: datacore update"
+  UPDATE_DOCKER_ID=${_daemon_info%%|*}
+  case "$UPDATE_DOCKER_CONTEXT:$UPDATE_DOCKER_ENDPOINT:${_daemon_info#*|}" in
+    colima:*|colima-*:*) UPDATE_DOCKER_RUNTIME=Colima ;;
+    *:*/.colima/*|*:*:Colima*) UPDATE_DOCKER_RUNTIME=Colima ;;
+    desktop-linux:*|*:*/.docker/desktop/*|*:*:'Docker Desktop'*) UPDATE_DOCKER_RUNTIME='Docker Desktop' ;;
+    *) UPDATE_DOCKER_RUNTIME='Docker Engine' ;;
+  esac
+  bind_update_runtime
+}
+
+bind_update_runtime() {
+  # Pin the default context's effective socket, or keep the named context for
+  # its TLS settings. The active context in Docker's config may have changed.
+  unset DOCKER_HOST DOCKER_CONTEXT
+  if [ "$UPDATE_DOCKER_CONTEXT" = default ]; then
+    DOCKER_HOST=$UPDATE_DOCKER_ENDPOINT; export DOCKER_HOST
+  else
+    DOCKER_CONTEXT=$UPDATE_DOCKER_CONTEXT; export DOCKER_CONTEXT
+  fi
+  require_update_runtime
+}
+
+require_update_runtime() {
+  if _endpoint=$(update_docker_endpoint "$UPDATE_DOCKER_CONTEXT") && [ "$_endpoint" = "$UPDATE_DOCKER_ENDPOINT" ] &&
+    _daemon_id=$(docker info --format '{{.ID}}' 2>/dev/null) && [ "$_daemon_id" = "$UPDATE_DOCKER_ID" ]; then
+    return 0
+  fi
+  case "$UPDATE_DOCKER_RUNTIME" in
+    Colima) _runtime_hint="Start Colima for the recorded profile with 'colima start' (use --profile for a named profile)." ;;
+    'Docker Desktop') _runtime_hint="Start Docker Desktop." ;;
+    *) _runtime_hint="Start Docker Engine on the recorded host." ;;
+  esac
+  die "[update_runtime_unavailable] The recorded $UPDATE_DOCKER_RUNTIME daemon for Docker context '$UPDATE_DOCKER_CONTEXT' is unavailable." \
+    "$_runtime_hint Restore the recorded endpoint if it changed, then retry."
 }
 
 candidate_promotion_complete() {
@@ -91,19 +149,28 @@ stop_update_stack() (
   cd "$1" && COMPOSE_PROFILES=litellm ./stop-datacore-local.sh
 )
 
+list_running_update_containers() {
+  require_update_runtime
+  _listed=0
+  _running=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>> "$RECOVERY_LOG") || _listed=$?
+  require_update_runtime
+  return "$_listed"
+}
+
 stop_recovery_stack() {
   # The bundle stops host helpers and runs Compose stop. A failed upgrade may
   # have reverted its .env. Check the recorded project directly for survivors.
+  require_update_runtime
   stop_update_stack "$1" >> "$RECOVERY_LOG" 2>&1 ||
     warn "The stop helper for ${1##*/} failed. See $RECOVERY_LOG."
-  _running=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>> "$RECOVERY_LOG") || return 1
+  list_running_update_containers || return 1
   if [ -n "$_running" ]; then
     printf '%s\n' "$_running" | while IFS= read -r _container; do
       docker stop "$_container" >> "$RECOVERY_LOG" 2>&1 || exit 1
-    done || return 1
-    _running=$(docker ps -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT" 2>> "$RECOVERY_LOG") || return 1
-    [ -z "$_running" ] || return 1
+    done || { require_update_runtime; return 1; }
+    list_running_update_containers || return 1
   fi
+  [ -z "$_running" ]
 }
 
 hold_update_stack() {
@@ -165,9 +232,11 @@ restore_previous_backup() {
   if ! supports_installer_restore; then
     die "[update_restore_unsupported] The previous bundle has no compatible recovery restore." \
       "Keep the pre-update backup: $PRE_UPDATE_BACKUP" \
+      "Retry the update with: datacore update" \
       "Restoring this backup requires a newer installer or bundle with a compatible restore helper." \
       "Full output: $RECOVERY_LOG"
   fi
+  require_update_runtime
   write_update_phase restoring ||
     recovery_failed rollback_state_failed "Could not record the requested restore."
   if (cd "$PREVIOUS_DIR" && ./restore-datacore-local.sh --installer-restore "$PRE_UPDATE_BACKUP" "$DATA_HOME") >> "$RECOVERY_LOG" 2>&1; then
@@ -189,27 +258,45 @@ restore_previous_backup() {
   fi
 }
 
-start_previous_version() {
+try_start_previous_version() {
+  require_update_runtime
+  _previous_failure=rollback_start_failed
+  _previous_problem="Could not load the previous version's images."
   for _image in "$PREVIOUS_DIR"/images/*.tar; do
     [ -f "$_image" ] || continue
-    docker load -i "$_image" >> "$RECOVERY_LOG" 2>&1 ||
-      recovery_failed rollback_start_failed "Could not load the previous version's images."
+    docker load -i "$_image" >> "$RECOVERY_LOG" 2>&1 || return 1
   done
-  if ! (
+  require_update_runtime
+  _previous_problem="The previous version could not start."
+  (
     cd "$PREVIOUS_DIR" || exit 1
     if grep -Eq '^DATACORE_LOCAL_ENABLE_LITELLM=["'"'"']?1["'"'"']?$' .env; then
       COMPOSE_PROFILES="${COMPOSE_PROFILES:+$COMPOSE_PROFILES,}litellm"
       export COMPOSE_PROFILES
     fi
     DATACORE_LOCAL_EDITION_SKIP_DOCTOR_GATE=1 ./start-datacore-local.sh
-  ) >> "$RECOVERY_LOG" 2>&1; then
+  ) >> "$RECOVERY_LOG" 2>&1 || return 1
+  _previous_failure=rollback_readiness_failed
+  _previous_problem="The previous version failed readiness checks."
+  (cd "$PREVIOUS_DIR" && BUNDLE_DIR="$PREVIOUS_DIR" check_startup) >> "$RECOVERY_LOG" 2>&1
+}
+
+start_previous_version() {
+  if ! try_start_previous_version; then
     stop_recovery_stack "$PREVIOUS_DIR" || warn "Could not stop the previous stack."
-    recovery_failed rollback_start_failed "The previous version could not start."
+    if [ "$UPDATE_PHASE" = previous-starting ]; then
+      write_update_phase previous-unhealthy ||
+        recovery_failed rollback_state_failed "Could not record that the previous version is unhealthy."
+      if [ "${1:-}" = update ]; then
+        warn "$_previous_problem Continuing the update. Full output: $RECOVERY_LOG"
+        return
+      fi
+      die "[update_previous_unhealthy] $_previous_problem The candidate never launched." \
+        "Retry the update with: datacore update" "Full output: $RECOVERY_LOG"
+    fi
+    recovery_failed "$_previous_failure" "$_previous_problem"
   fi
-  if ! (cd "$PREVIOUS_DIR" && BUNDLE_DIR="$PREVIOUS_DIR" check_startup) >> "$RECOVERY_LOG" 2>&1; then
-    stop_recovery_stack "$PREVIOUS_DIR" || warn "Could not stop the previous stack."
-    recovery_failed rollback_readiness_failed "The previous version failed readiness checks."
-  fi
+  require_update_runtime
   (point_current_at "$PREVIOUS_DIR") ||
     recovery_failed rollback_state_failed "Could not select the previous version."
   _last_good=$(mktemp "$DATA_HOME/.last-good-bundle.XXXXXXXX") &&
@@ -228,16 +315,21 @@ start_restored_version() {
 resume_update() {
   require_update_state
   case "$UPDATE_PHASE" in
-    preparing|backup-taken|previous-starting)
+    preparing|backup-taken|previous-starting|previous-unhealthy)
       [ -z "${RECOVERY_OPTION:-}" ] ||
-        die "[update_restore_not_needed] The candidate never launched. Run datacore recover."
+        die "[update_restore_not_needed] The candidate never launched. Run datacore recover or datacore update."
+      if [ "$UPDATE_PHASE" = previous-unhealthy ] && [ "${1:-}" = update ]; then
+        warn "The previous version failed to start or pass readiness checks. Continuing the update."
+        return
+      fi
       suspend_update_login_agent ||
         recovery_failed update_login_agent_failed "Could not disarm the macOS login agent."
       info "The candidate never launched. Starting the previous version with its existing data."
       write_update_phase previous-starting ||
         recovery_failed rollback_state_failed "Could not record that the previous version can start."
-      start_previous_version
-      ok "The previous version passed readiness. Its data was left in place."
+      UPDATE_PHASE=previous-starting
+      start_previous_version "${1:-}"
+      if ! update_pending; then ok "The previous version passed readiness. Its data was left in place."; fi
       ;;
     candidate-ready)
       if ! candidate_promotion_complete ||
@@ -342,13 +434,6 @@ recover_main() {
     return
   fi
   . "$BIN_DIR/lib/update-startup.sh"
-  if command -v ensure_container_runtime >/dev/null 2>&1; then
-    ensure_container_runtime
-  elif ! docker info >/dev/null 2>&1; then
-    # Older installers wrote the readiness functions without the runtime setup.
-    die "[update_runtime_unavailable] Docker is unreachable." \
-      "Start the original runtime (open Docker Desktop, run 'colima start' for the original Colima profile, or run 'sudo systemctl start docker' on Linux), then retry."
-  fi
   RECOVERY_LOG=$(mktemp "$INSTALL_ROOT/.recovery-log.XXXXXXXX") || die "Could not create a recovery log."
   resume_update
 }
