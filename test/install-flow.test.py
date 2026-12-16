@@ -914,10 +914,10 @@ class InstallFlowTests(unittest.TestCase):
         self.assertNotIn("start previous", (self.home / "calls").read_text())
 
     def test_retry_rejects_a_release_older_than_the_failed_candidate(self):
-        fixture = self.prepare_upgrade(candidate_version="0.1.98")
+        fixture = self.prepare_upgrade()
         root, previous, target, data, executable = fixture
         self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING), fixture)
-        older = target.with_name("datacore-local-edition-0.1.97")
+        older = target.with_name("datacore-local-edition-0.1.98")
         target.rename(older)
         result = self.run_transactional_startup((root, previous, older, data, executable), MISSING_CLI)
         self.assert_failure_hold(result, fixture)
