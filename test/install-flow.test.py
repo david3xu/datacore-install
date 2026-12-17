@@ -124,6 +124,25 @@ class InstallFlowTests(unittest.TestCase):
         self.assertNotEqual(self.report_ok(MISSING_CLI, 1, optional=False).returncode, 0)
         self.assertNotEqual(self.report_ok(MISSING_CLI_NEW, 1, optional=False).returncode, 0)
 
+    def test_doctor_report_requires_single_word_disk_check_ids(self):
+        report = (
+            "datacore doctor report\n"
+            "✓ OK   runtime:reachable\n"
+            "· SKIP bridge_dispatch:launcher:muse\n"
+            "✓ OK   disk:bridge_run_scratch\n"
+            "    0.1 GiB on disk, 23.4 GiB free on volume (76% used)\n"
+            "! WARN disk:bridge_run_logs\n"
+            "    6.0 GiB on disk, 23.4 GiB free on volume (76% used)\n"
+            "✓ OK   disk:checkout:sample\n"
+            "    1.0 GiB on disk, 23.4 GiB free on volume (76% used)\n"
+            "summary: 3 ok, 0 fail, 1 warn, 1 skip (5 total)\n"
+        )
+        result = self.report_ok(report)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        result = self.report_ok(report.replace("disk:bridge_run_logs", "Bridge run logs"))
+        self.assertEqual(result.returncode, 1, result.stderr)
+
     def test_installer_gate_warns_on_nonblocking_doctor_warnings_and_continues(self):
         bundle = self.home / "bundle"
         bundle.mkdir()
@@ -917,7 +936,7 @@ class InstallFlowTests(unittest.TestCase):
         fixture = self.prepare_upgrade()
         root, previous, target, data, executable = fixture
         self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING), fixture)
-        older = target.with_name("datacore-local-edition-0.1.102")
+        older = target.with_name("datacore-local-edition-0.1.103")
         target.rename(older)
         result = self.run_transactional_startup((root, previous, older, data, executable), MISSING_CLI)
         self.assert_failure_hold(result, fixture)
