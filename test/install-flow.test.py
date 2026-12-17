@@ -917,7 +917,7 @@ class InstallFlowTests(unittest.TestCase):
         fixture = self.prepare_upgrade()
         root, previous, target, data, executable = fixture
         self.assert_failure_hold(self.run_transactional_startup(fixture, BLOCKING), fixture)
-        older = target.with_name("datacore-local-edition-0.1.99")
+        older = target.with_name("datacore-local-edition-0.1.100")
         target.rename(older)
         result = self.run_transactional_startup((root, previous, older, data, executable), MISSING_CLI)
         self.assert_failure_hold(result, fixture)

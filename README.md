@@ -8,7 +8,7 @@ This repository holds the installer and documentation. **It contains no Datacore
 ## Install
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.100/install.sh &&
+curl -fsSLO https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.101/install.sh &&
 sh install.sh
 ```
 
@@ -23,14 +23,15 @@ acceptance explicitly before piping the installer:
 
 ```bash
 export DATACORE_ACCEPT_EULA=1
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.100/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.101/install.sh | sh
 ```
 
-## What's new in 0.1.100
+## What's new in 0.1.101
 
-Long-running AI tasks can finish and hand off for review. Task reassignment works again,
-and each worker uses its own tool's saved sign-in.
-To upgrade from 0.1.99, run `datacore update`. See the [v0.1.100 release notes](RELEASES/v0.1.100.md).
+Codex workers can reach OpenAI again from the macOS sandbox. Claude Code and
+Antigravity workers still need a working one-time sign-in.
+To upgrade directly from 0.1.99 or 0.1.100, run `datacore update`.
+See the [v0.1.101 release notes](RELEASES/v0.1.101.md).
 
 ### Changes introduced in 0.1.98
 
@@ -55,13 +56,13 @@ On macOS, use the default Colima profile. If Docker Desktop still has Datacore c
 including stopped ones, remove them while preserving your data and backups. Keep Desktop reachable
 so the installer can verify clearance. Follow the [Docker Desktop move guide](#move-an-existing-macos-install-from-docker-desktop-to-colima).
 
-Once 0.1.100 is published, run `datacore update`. If Docker Desktop is stopped and you have
+Once 0.1.101 is published, run `datacore update`. If Docker Desktop is stopped and you have
 already verified that it has no Datacore containers, pass the clearance flag directly to the
-0.1.100 installer for this first update. The 0.1.96 CLI rejects the flag. Use the same
+0.1.101 installer for this first update. The 0.1.96 CLI rejects the flag. Use the same
 `DATACORE_INSTALL_ROOT` if you set a custom install root.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.100/install.sh -o install.sh &&
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.101/install.sh -o install.sh &&
 sh install.sh --confirm-no-docker-desktop-stack
 ```
 
@@ -73,7 +74,7 @@ need the flag again.
 Follow the same update procedure and keep the existing install root. On macOS, first set
 `install_root` to the absolute path of that installation, enter the bundle with
 `cd -P "$install_root/current"`, run `./stop-host-worker-bridge.sh`, and confirm the bridge
-listener has stopped. The stock 0.1.95 backup command omits Coordinator configuration. The 0.1.100
+listener has stopped. The stock 0.1.95 backup command omits Coordinator configuration. The 0.1.101
 installer includes it in the pre-update snapshot.
 
 ### Retry Claude Desktop registration
@@ -93,7 +94,7 @@ result from the helper's exit code. Restart Claude Desktop after the merge succe
 
 ## Update and recovery
 
-The 0.1.100 installer checks free space, stops the previous stack, and snapshots its database and
+The 0.1.101 installer checks free space, stops the previous stack, and snapshots its database and
 Coordinator configuration before launching the candidate. Same-version reinstalls use the same
 backup path. A fresh install with no data skips the backup. The installer keeps the three most
 recent pre-update archives under `<install-root>/backups/`, including the archive in use.
@@ -278,7 +279,7 @@ Nothing is hand-edited. You will not be asked to open a file in an editor.
 ## After installing
 
 ```
-✓ Datacore 0.1.100 is running
+✓ Datacore 0.1.101 is running
 
   Runtime    http://127.0.0.1:43123
   MCP        Claude Code
@@ -353,7 +354,7 @@ written and the install says so (`MCP  not registered`). Re-run the installer �
 reuses the installed bundle and registers every AI client it now finds:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.100/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/david3xu/datacore-install/v0.1.101/install.sh | sh
 ```
 
 Then restart the client and ask it *"what tasks do I have?"*. If it answers, the client connection
