@@ -115,21 +115,14 @@ installed_clis() {
   return 0
 }
 
-# Lanes that run inside the host worker bridge and have no binary to find on PATH. `openai-api-worker`
-# is the one today: its catalogue `cli` is `openai-api`, so installed_clis can never report it and
-# prune dropped the family on every install. Such a lane is present when it is enabled: the key
-# variable holds a value AND DATACORE_OPENAI_API_WORKER_ENABLED=1, both in the bundle's .env (the
-# file the bridge is started from). The key's VALUE is never read into a variable, printed or
-# passed on -- grep -q only answers whether a non-empty value follows the name.
+# Lanes that run inside the host worker bridge have no binary to find on PATH (`openai-api-worker`,
+# catalogue `cli: openai-api`, is the one today), so installed_clis can never report them. Whether
+# one is enabled is decided inside prune (bridgeLanes in the JS below), from the bundle's .env with
+# the bundle's own env-file semantics. This only names the file: the one the bridge starts from.
 # Kept apart from installed_clis on purpose: that list feeds the "CLIs installed on this machine"
 # message, and an API lane is not a CLI the user installed.
-bridge_lanes() {
-  _env="${DATACORE_BRIDGE_ENV_FILE:-$ROOT/current/.env}"
-  [ -f "$_env" ] || return 0
-  grep -Eq '^DATACORE_OPENAI_API_KEY=[^[:space:]]' "$_env" 2>/dev/null || return 0
-  grep -Eq '^DATACORE_OPENAI_API_WORKER_ENABLED=1[[:space:]]*$' "$_env" 2>/dev/null || return 0
-  printf 'openai-api\n'
-  return 0
+bridge_env_file() {
+  printf '%s\n' "${DATACORE_BRIDGE_ENV_FILE:-$ROOT/current/.env}"
 }
 
 # The bridge reads the registry when it starts, so a change while it is running is invisible until
@@ -286,6 +279,58 @@ const MIRRORS = (process.env.DC_REGISTRY_MIRRORS || "")
   .split("\n")
   .map((p) => p.trim())
   .filter((p) => p && p !== registryPath && existsSync(p));
+
+// ---- in-bridge lanes ---------------------------------------------------------------------------
+//
+// A family whose catalogue `cli` runs inside the host worker bridge has no binary on PATH, and the
+// catalogue keeps it out of the default profile (`openai-api-worker`: inDefaultProfile:false). The
+// bundle enables it from its .env: a valid key AND an explicit enable flag. That opt-in is the
+// user's choice, so prune honours it as it honours `chosen` -- without recording it in the choices
+// file, so unsetting the variables turns the lane off again. An explicit `disabled` entry still
+// wins; that check runs before this one.
+//
+// The .env is read the way the bundle reads it (packages/workspace-tooling env-file/parser.ts):
+// optional `export `, an unquoted ` #` comment dropped, one matching pair of surrounding quotes
+// removed, the last assignment winning. The key is valid under validateCodexApiKey: non-empty after
+// trimming, no whitespace or control characters. Its value stays inside bridgeLanes: it is never
+// printed, logged or returned.
+const BRIDGE_LANES = [
+  { cli: "openai-api", keyVar: "DATACORE_OPENAI_API_KEY", flagVar: "DATACORE_OPENAI_API_WORKER_ENABLED" },
+];
+
+function parseEnvLogical(text) {
+  const values = {};
+  for (const line of text.split(/\r?\n/)) {
+    const m = /^\s*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=/u.exec(line);
+    if (!m) continue;
+    let value = line.slice(m[0].length);
+    let quote = null, afterWs = false;
+    for (let i = 0; i < value.length; i++) {
+      const c = value[i];
+      if (c === "\\" && quote !== "'") { i++; }
+      else if (quote) { if (c === quote) quote = null; }
+      else if (c === "'" || c === '"') { quote = c; }
+      else if (c === "#" && afterWs) { value = value.slice(0, i); break; }
+      else if (c === " " || c === "\t") { afterWs = true; continue; }
+      afterWs = false;
+    }
+    values[m[1]] = value.trim().replace(/^(['"])(.*)\1$/u, "$2");
+  }
+  return values;
+}
+
+function bridgeLanes() {
+  const lanes = new Set();
+  const file = process.env.DC_BRIDGE_ENV_FILE || "";
+  if (!file || !existsSync(file)) return lanes;
+  let env;
+  try { env = parseEnvLogical(readFileSync(file, "utf8")); } catch { return lanes; }
+  for (const lane of BRIDGE_LANES) {
+    const key = (env[lane.keyVar] || "").trim();
+    if (key && !/[\s\p{Cc}]/u.test(key) && env[lane.flagVar] === "1") lanes.add(lane.cli);
+  }
+  return lanes;
+}
 
 // ---- the choices file --------------------------------------------------------------------------
 //
@@ -854,6 +899,7 @@ if (cmd === "list") {
 if (cmd === "prune") {
   // rest = CLI binaries that resolve on this machine, as the family `cli` names them.
   const present = new Set(rest.filter(Boolean));
+  const lanes = bridgeLanes();
 
   let beforeIds = null;
   const prevWorkersMap = new Map();
@@ -950,9 +996,11 @@ if (cmd === "prune") {
   const disabled = new Set((state && state.disabled) || []);
   const keep = onePerFamily(catalogue.workers, fams, (w, meta, fam) => {
     if (isInfra(w) || disabled.has(fam)) return false;
-    // The default profile, or an explicit choice. A choice outranks the default: the user asked.
-    if (!meta.inDefault && !chosen.has(fam)) return false;
-    return present.has(meta.cli || w.cli);          // and the CLI has to actually be installed
+    const cli = meta.cli || w.cli;
+    // The default profile, an explicit choice, or an enabled in-bridge lane. A choice outranks the
+    // default: the user asked. A lane's key and flag in the bundle .env are the same kind of ask.
+    if (!meta.inDefault && !chosen.has(fam) && !lanes.has(cli)) return false;
+    return present.has(cli) || lanes.has(cli);      // and the CLI (or the enabled lane) is there
   }, (state && state.selected) || {});
   registry.workers = [...catalogue.workers.filter(isInfra), ...keep];
   writeRegistry(registry, { choose: migrated });
@@ -1230,7 +1278,9 @@ cmd_remove() {
 # from having enabled too much.
 cmd_prune() {
   # shellcheck disable=SC2046  # deliberate word splitting: one argument per installed CLI
-  registry_tool prune $(installed_clis | tr '\n' ' ') $(bridge_lanes | tr '\n' ' ') || exit $?
+  DC_BRIDGE_ENV_FILE=$(bridge_env_file)
+  export DC_BRIDGE_ENV_FILE
+  registry_tool prune $(installed_clis | tr '\n' ' ') || exit $?
   point_coordinator_at_generated_executors
   restart_coordinator_if_needed
   restart_bridge_if_running
