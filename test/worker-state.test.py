@@ -393,5 +393,68 @@ class WorkerStateTests(unittest.TestCase):
         self.assertEqual(marker["current"], str((self.f.root / "versions" / "new").resolve()))
 
 
+@unittest.skipUnless(NODE, "Node is required as the isolated Bun-compatible runner")
+class BridgeLaneTests(unittest.TestCase):
+    """An in-bridge lane (cli `openai-api`, no binary) is kept by prune only when it is enabled."""
+    API = worker("openai-api-worker", "openai-api", "default", ["implementation", "rework"])
+    SECRET = "sk-fixture-bridge-lane-secret"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="datacore-worker-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.f = Fixture(Path(self.temp.name))
+        self.f.version("old", workers=DEFAULT + [self.API])
+        # Same minified shape config() emits, for a default-profile family whose cli has no binary.
+        block = ('var MA=["default"];var FA={agentFamily:"openai-api-worker",cli:"openai-api",'
+                 'modelAliases:MA,defaultModelAlias:"default",inDefaultProfile:true,'
+                 'phases:["implementation","rework"]};')
+        (self.f.current / "support" / "install-config.js").write_text(config() + "\n" + block)
+
+    def env(self, *lines):
+        (self.f.current / ".env").write_text("".join(line + "\n" for line in lines))
+
+    def prune(self):
+        result = self.f.run("prune")
+        self.assertNotIn(self.SECRET, result.stdout + result.stderr)
+        return result
+
+    def test_enabled_lane_with_key_survives_prune_without_leaking_the_key(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertIn(self.API["agent_id"], self.f.ids())
+        written = "".join(p.read_text() for p in self.f.data.rglob("*") if p.is_file())
+        self.assertNotIn(self.SECRET, written)
+
+    def test_lane_is_pruned_without_the_enable_flag(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_flag_is_not_exactly_one(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=0")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_key_is_empty(self):
+        self.env("DATACORE_OPENAI_API_KEY=", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_key_is_absent(self):
+        self.env("DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_key_name_is_misspelled(self):
+        self.env(f"DATACORE_OPENAI_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_enabled_lane_does_not_disturb_cli_families(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertTrue({w["agent_id"] for w in DEFAULT} <= self.f.ids())
+
+
 if __name__ == "__main__":
     unittest.main()

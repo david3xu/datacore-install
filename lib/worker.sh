@@ -115,6 +115,23 @@ installed_clis() {
   return 0
 }
 
+# Lanes that run inside the host worker bridge and have no binary to find on PATH. `openai-api-worker`
+# is the one today: its catalogue `cli` is `openai-api`, so installed_clis can never report it and
+# prune dropped the family on every install. Such a lane is present when it is enabled: the key
+# variable holds a value AND DATACORE_OPENAI_API_WORKER_ENABLED=1, both in the bundle's .env (the
+# file the bridge is started from). The key's VALUE is never read into a variable, printed or
+# passed on -- grep -q only answers whether a non-empty value follows the name.
+# Kept apart from installed_clis on purpose: that list feeds the "CLIs installed on this machine"
+# message, and an API lane is not a CLI the user installed.
+bridge_lanes() {
+  _env="${DATACORE_BRIDGE_ENV_FILE:-$ROOT/current/.env}"
+  [ -f "$_env" ] || return 0
+  grep -Eq '^DATACORE_OPENAI_API_KEY=[^[:space:]]' "$_env" 2>/dev/null || return 0
+  grep -Eq '^DATACORE_OPENAI_API_WORKER_ENABLED=1[[:space:]]*$' "$_env" 2>/dev/null || return 0
+  printf 'openai-api\n'
+  return 0
+}
+
 # The bridge reads the registry when it starts, so a change while it is running is invisible until
 # it restarts. On a minimal install it is not running and there is nothing to do.
 # generated/ exists twice for the same reason the registry does: the install mirrors it into the
@@ -1213,7 +1230,7 @@ cmd_remove() {
 # from having enabled too much.
 cmd_prune() {
   # shellcheck disable=SC2046  # deliberate word splitting: one argument per installed CLI
-  registry_tool prune $(installed_clis | tr '\n' ' ') || exit $?
+  registry_tool prune $(installed_clis | tr '\n' ' ') $(bridge_lanes | tr '\n' ' ') || exit $?
   point_coordinator_at_generated_executors
   restart_coordinator_if_needed
   restart_bridge_if_running
