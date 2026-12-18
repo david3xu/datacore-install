@@ -292,8 +292,9 @@ const MIRRORS = (process.env.DC_REGISTRY_MIRRORS || "")
 // The .env is read the way the bundle reads it (packages/workspace-tooling env-file/parser.ts):
 // optional `export `, an unquoted ` #` comment dropped, one matching pair of surrounding quotes
 // removed, the last assignment winning. The key is valid under validateCodexApiKey: non-empty after
-// trimming, no whitespace or control characters. Its value stays inside bridgeLanes: it is never
-// printed, logged or returned.
+// trimming, no whitespace or control characters. The enable flag is trimmed after quote removal, so
+// a padded quoted value such as " 1 " counts as 1, as the bundle's worker-registry-config.ts does.
+// Its value stays inside bridgeLanes: it is never printed, logged or returned.
 const BRIDGE_LANES = [
   { cli: "openai-api", keyVar: "DATACORE_OPENAI_API_KEY", flagVar: "DATACORE_OPENAI_API_WORKER_ENABLED" },
 ];
@@ -327,7 +328,7 @@ function bridgeLanes() {
   try { env = parseEnvLogical(readFileSync(file, "utf8")); } catch { return lanes; }
   for (const lane of BRIDGE_LANES) {
     const key = (env[lane.keyVar] || "").trim();
-    if (key && !/[\s\p{Cc}]/u.test(key) && env[lane.flagVar] === "1") lanes.add(lane.cli);
+    if (key && !/[\s\p{Cc}]/u.test(key) && (env[lane.flagVar] || "").trim() === "1") lanes.add(lane.cli);
   }
   return lanes;
 }

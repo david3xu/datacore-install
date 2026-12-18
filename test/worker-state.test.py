@@ -529,6 +529,8 @@ class BridgeLaneTests(unittest.TestCase):
             (f'DATACORE_OPENAI_API_KEY="{self.SECRET}"', "export DATACORE_OPENAI_API_WORKER_ENABLED=1"),
             ("DATACORE_OPENAI_API_WORKER_ENABLED=0", f"DATACORE_OPENAI_API_KEY={self.SECRET}",
              "DATACORE_OPENAI_API_WORKER_ENABLED=1"),  # last assignment wins
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", 'DATACORE_OPENAI_API_WORKER_ENABLED=" 1 "'),
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=' 1 '"),
         ):
             with self.subTest(lines=[l.replace(self.SECRET, "<key>") for l in lines]):
                 self.persist(chosen=[])
