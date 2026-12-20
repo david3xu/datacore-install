@@ -1,7 +1,7 @@
 #!/bin/sh
 # Datacore worker management — enable, list and disable the AI workers the runtime dispatches to.
 #
-# Usage: datacore worker add [name] | list | remove <name> | prune
+# Usage: datacore worker add [name] | list | remove <name> | prune | model list|add|remove
 #
 # A worker here is an entry in the bundle's generated worker registry. That registry is the only
 # list the host worker bridge reads, so enabling a worker means putting it there and disabling one
@@ -71,6 +71,16 @@ export DC_RUNTIME_REGISTRY="$RUNTIME_REGISTRY"
 # re-run the installer.
 export DC_BUNDLE_DIR="$ROOT/current"
 export DC_COMPOSE_PROJECT="$COMPOSE_PROJECT"
+
+# The model alias settings file the bundle's reader loads: DATACORE_WORKER_MODELS_PATH (environment,
+# else the bundle .env, as DATA_HOME is found above), otherwise worker-models.json in the data dir.
+WORKER_MODELS="${DATACORE_WORKER_MODELS_PATH:-}"
+if [ -z "$WORKER_MODELS" ] && [ -f "$ROOT/current/.env" ]; then
+  WORKER_MODELS=$(grep '^DATACORE_WORKER_MODELS_PATH=' "$ROOT/current/.env" 2>/dev/null | head -1 | cut -d= -f2- | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/" || true)
+fi
+[ -n "$WORKER_MODELS" ] || WORKER_MODELS="$DATA_HOME/worker-models.json"
+export DC_WORKER_MODELS_PATH="$WORKER_MODELS"
+export DC_DATA_HOME="$DATA_HOME"
 
 # A worker in the registry is not yet a worker the Coordinator will dispatch to: dispatch is gated
 # on an *executor profile* matching the task's target agent, and the bundle ships a curated example
@@ -604,7 +614,7 @@ function provisionEntries(run, known, selAlias) {
 // Identities are never candidates for enable/disable and are never pruned.
 const isInfra = (w) => !(w.phases || []).length;
 const familyOf = (w) => String(w.agent_id || "").split("@")[0];
-const die = (m) => { console.error(m); process.exit(1); };
+const die = (...m) => { console.error(m.join("\n")); process.exit(1); };
 
 // The bundle's own catalogue of worker families, read out of its minified config. This is the
 // source of truth for which families are in the default profile and which alias each one defaults
@@ -847,6 +857,147 @@ catalogue.workers = catalogue.workers || [];
 }
 
 const fams = families(configPath);
+
+// ---- model alias settings: `datacore worker model add|remove|list` -----------------------------
+//
+// The settings file (worker-models.json) belongs to the bundle's reader, which is the only judge of
+// what is valid; this block never re-implements its rules. It builds the whole candidate file, hands
+// it to the reader at a temporary path in the same directory, and renames it over the real file only
+// when the reader accepts it. A refusal at any point unlinks the temporary file and leaves the real
+// one byte-identical. The checks made here first (unknown family, built-in alias, duplicate, alias
+// or model spelling) exist only to give a plainer message than the reader's.
+if (cmd === "model") {
+  const [op, mFamily, mAlias, mModel, mEffort] = rest;
+  const target = process.env.DC_WORKER_MODELS_PATH || "";
+  const reader = join(BUNDLE_DIR, "support", "worker-models.js");
+  const SAFE = /^[A-Za-z0-9][A-Za-z0-9._:+\/-]*$/;
+  if (!target) die("Cannot tell where the worker model settings file lives (no data directory).");
+  if (!BUNDLE_DIR || !existsSync(reader)) {
+    die(`This bundle has no worker model settings reader at ${reader}.`,
+      "  Model aliases need a Local Edition bundle that ships it, so nothing was written.",
+      "  Update Datacore (datacore update), then try again.");
+  }
+
+  const askReader = (path) => {
+    const res = spawnSync(process.execPath, [reader, "--json"], {
+      encoding: "utf8",
+      env: { ...process.env, DATACORE_LOCAL_BUNDLE_DIR: BUNDLE_DIR, DATACORE_WORKER_MODELS_PATH: path,
+             DATACORE_HOME: process.env.DC_DATA_HOME || process.env.DATACORE_HOME || "" },
+    });
+    let report = null;
+    try { report = JSON.parse(res.stdout || "null"); } catch { /* handled below */ }
+    if (report?.status === "invalid") return { error: typeof report.error === "string" ? report.error : "the settings were rejected" };
+    if (res.status !== 0 || !["loaded", "absent"].includes(report?.status) || !Array.isArray(report.additions) ||
+        !report.additions.every((e) => typeof e?.family === "string" && typeof e?.alias === "string")) {
+      return { error: res.error?.message || res.stderr?.trim() || "the bundle worker model settings reader returned an unexpected result." };
+    }
+    return { report };
+  };
+
+  // Current file: absent is an empty list; a file this command cannot parse is never overwritten.
+  let doc = { version: 1, models: [] };
+  const fileExists = existsSync(target);
+  if (fileExists) {
+    try {
+      doc = read(target);
+      if (!doc || Array.isArray(doc) || typeof doc !== "object" || !Array.isArray(doc.models)) throw new Error("not a settings document");
+    } catch {
+      die(`Cannot read worker model settings at ${target}: it is not a valid settings file.`,
+        "  The file was left unchanged. Fix or remove it, then try again.");
+    }
+  }
+  const entryName = (e) => `${e?.family}@${e?.alias}`;
+
+  if (op === "list") {
+    const got = askReader(target);
+    if (got.error) die(`Worker model settings at ${target} are not usable:`, `  ${got.error}`);
+    const adds = got.report.additions;
+    if (got.report.status === "absent" || !adds.length) {
+      console.log(`  No model aliases configured (${got.report.path || target}).`);
+      console.log("  Add one:  datacore worker model add <family> <alias> --model <id>");
+      process.exit(0);
+    }
+    // Only these four fields are ever printed, whatever else an entry or the file carries.
+    const fromFile = new Map((doc.models || []).map((e) => [entryName(e), e]));
+    const cell = (v) => (typeof v === "string" && v ? v : "-");
+    const rows = adds.map((e) => {
+      const f = fromFile.get(entryName(e)) || {};
+      return [e.family, e.alias, cell(e.model ?? f.model), cell(e.effort ?? f.effort)];
+    });
+    const head = ["FAMILY", "ALIAS", "MODEL", "EFFORT"];
+    const w = head.map((h, i) => Math.max(h.length, ...rows.map((r) => r[i].length)));
+    const line = (r) => "  " + r.map((c, i) => c.padEnd(w[i])).join("  ").trimEnd();
+    console.log(`Model aliases from ${got.report.path || target}:`);
+    console.log(line(head));
+    for (const r of rows) console.log(line(r));
+    process.exit(0);
+  }
+
+  if (op !== "add" && op !== "remove") die("usage: datacore worker model add|remove|list");
+  if (!mFamily || !mAlias) {
+    die(`usage: datacore worker model ${op} <family> <alias>${op === "add" ? " --model <id> [--effort <value>] [--enable]" : ""}`);
+  }
+  const meta = fams.get(mFamily);
+  if (op === "add") {
+    if (!meta) {
+      die(`'${mFamily}' is not a worker family this bundle knows.`,
+        `  Known families: ${[...fams.keys()].join(", ") || "(none)"}`);
+    }
+    if (!SAFE.test(mAlias) || mAlias.length > 120) die(`'${mAlias}' is not a usable alias name: use letters, digits and . _ - only.`);
+    if (meta.aliases.includes(mAlias)) die(`'${mAlias}' is already a built-in model alias of ${mFamily}.`, "  Choose a different alias name.");
+    if (!mModel) die("Missing --model <id>: say which model this alias runs.");
+    if (!SAFE.test(mModel) || mModel.length > 200) die(`'${mModel}' is not a usable model id.`);
+    if (mEffort && !SAFE.test(mEffort)) die(`'${mEffort}' is not a usable effort value.`);
+    if (doc.models.some((e) => e?.family === mFamily && e?.alias === mAlias)) {
+      die(`${mFamily}@${mAlias} is already configured.`, `  Remove it first: datacore worker model remove ${mFamily} ${mAlias}`);
+    }
+    const entry = { family: mFamily, alias: mAlias, model: mModel };
+    if (mEffort) entry.effort = mEffort;
+    doc.models = [...doc.models, entry];
+  } else {
+    if (!doc.models.some((e) => e?.family === mFamily && e?.alias === mAlias)) {
+      die(`${mFamily}@${mAlias} is not a configured model alias.`, "  See: datacore worker model list");
+    }
+    const id = `${mFamily}@${mAlias}`;
+    const state = readState();
+    const enabled = registry.workers.some((w) => w.agent_id === id) || (state?.selected || {})[mFamily] === id;
+    if (enabled) {
+      die(`${id} is enabled. Disable it first, then remove the alias:`,
+        `  datacore worker remove ${id}`, `  datacore worker model remove ${mFamily} ${mAlias}`);
+    }
+    doc.models = doc.models.filter((e) => !(e?.family === mFamily && e?.alias === mAlias));
+  }
+
+  // Candidate beside the real file (same directory, so the rename is atomic), private from the first
+  // byte, judged by the bundle's reader, then renamed over the real file.
+  const tmp = `${target}.tmp-${process.pid}`;
+  // process.exit() skips finally blocks, so every refusal goes through bail() to drop the candidate.
+  const bail = (...m) => { try { unlinkSync(tmp); } catch { /* never created */ } die(...m); };
+  try {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    chmodSync(tmp, 0o600);
+  } catch (err) {
+    bail(`Could not stage the new settings next to ${target}: ${err.message}`, "  Nothing was changed.");
+  }
+  const got = askReader(tmp);
+  if (got.error) {
+    bail("The bundle rejected this change, so nothing was written:", `  ${got.error}`,
+      `  ${fileExists ? "The existing settings file was left unchanged." : "No settings file was created."}`);
+  }
+  const names = new Set(got.report.additions.map(entryName));
+  if (names.has(`${mFamily}@${mAlias}`) !== (op === "add")) {
+    bail(`The bundle reader did not ${op === "add" ? "accept" : "drop"} ${mFamily}@${mAlias}, so nothing was written.`);
+  }
+  try {
+    renameSync(tmp, target);
+  } catch (err) {
+    bail(`Could not replace ${target}: ${err.message}`, "  The existing settings file was left unchanged.");
+  }
+  console.log(`  ${op === "add" ? "added" : "removed"} model alias ${mFamily}@${mAlias} (${target})`);
+  process.exit(0);
+}
+
 const modelSettings = cmd === "enable" || cmd === "list" ? mergeModelAliases(fams) : undefined;
 
 if (cmd === "sync") {
@@ -1284,6 +1435,63 @@ cmd_remove() {
   say "  Run: datacore worker list"
 }
 
+# ---------------------------------------------------------------- subcommand: model
+
+# Manage the model aliases in the bundle's worker model settings file. A new alias is not enabled
+# until `worker add family@alias`; removing one never disables anything on its own.
+model_usage() {
+  cat >&2 <<'EOF'
+Usage: datacore worker model <subcommand>
+
+  list                                   show configured model aliases
+  add <family> <alias> --model <id> [--effort <value>] [--enable]
+                                         configure an alias; --enable also runs
+                                         `datacore worker add <family>@<alias>`
+  remove <family> <alias>                delete an alias that is not enabled
+EOF
+  exit 2
+}
+
+cmd_model() {
+  _op="${1:-}"; [ $# -gt 0 ] && shift || true
+  case "$_op" in
+    list)
+      [ $# -eq 0 ] || model_usage
+      registry_tool model list ;;
+    add)
+      _fam=''; _alias=''; _model=''; _effort=''; _enable=0
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          --model)    [ $# -ge 2 ] || die "--model needs a value"; _model=$2; shift 2 ;;
+          --model=*)  _model=${1#--model=}; shift ;;
+          --effort)   [ $# -ge 2 ] || die "--effort needs a value"; _effort=$2; shift 2 ;;
+          --effort=*) _effort=${1#--effort=}; shift ;;
+          --enable)   _enable=1; shift ;;
+          -*)         die "Unknown option for worker model add: $1" ;;
+          *)
+            if [ -z "$_fam" ]; then _fam=$1
+            elif [ -z "$_alias" ]; then _alias=$1
+            else die "worker model add takes one family and one alias; got extra argument: $1"
+            fi
+            shift ;;
+        esac
+      done
+      [ -n "$_fam" ] && [ -n "$_alias" ] || model_usage
+      registry_tool model add "$_fam" "$_alias" "$_model" "$_effort" || exit $?
+      if [ "$_enable" = 1 ]; then
+        # One name, through the normal enable path, reading the file this command just wrote.
+        DATACORE_WORKER_MODELS_PATH="$WORKER_MODELS"; export DATACORE_WORKER_MODELS_PATH
+        cmd_add "$_fam@$_alias"
+      else
+        say "  Enable it:  datacore worker add $_fam@$_alias"
+      fi ;;
+    remove)
+      [ $# -eq 2 ] || model_usage
+      registry_tool model remove "$1" "$2" ;;
+    *) model_usage ;;
+  esac
+}
+
 # ---------------------------------------------------------------- subcommand: prune
 
 # Reset the registry to the lean default: one worker per family the bundle flags as in its default
@@ -1315,6 +1523,13 @@ Subcommands:
                    selected models; only installed CLIs are enabled. The
                    openai-api lane runs in the bridge and stays on while its
                    .env opt-in is set (see docs/CLI-AND-MODELS.md)
+  model list|add|remove
+                   manage model aliases in the bundle's worker model settings:
+                     model list
+                     model add <family> <alias> --model <id> [--effort <v>] [--enable]
+                     model remove <family> <alias>
+                   An added alias is enabled with `worker add <family>@<alias>`
+                   (or --enable); remove refuses while it is enabled
   sync             regenerate the Coordinator's executor profiles from the
                    registry. The installer runs this for you; run it yourself
                    if `datacore doctor` reports executor_config:file_present
@@ -1348,6 +1563,7 @@ case "$subcmd" in
   list)   cmd_list   "$@" ;;
   remove) cmd_remove "$@" ;;
   prune)  cmd_prune  "$@" ;;
+  model)  cmd_model  "$@" ;;
   sync)   cmd_sync   "$@" ;;
   *) printf 'Unknown subcommand: %s\nRun: datacore worker --help\n' "$subcmd" >&2; exit 2 ;;
 esac

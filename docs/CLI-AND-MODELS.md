@@ -58,6 +58,39 @@ If the bundle lacks the reader or the settings file fails validation, the comman
 reason and only enables built-in aliases for known families. Stored credentials for custom
 aliases can be reused once the settings are valid again.
 
+#### Manage model aliases
+
+You do not have to edit `worker-models.json` by hand. `datacore worker model` adds, removes and
+lists the aliases in that file:
+
+```bash
+datacore worker model list
+datacore worker model add codex-worker my-model --model vendor-model-9 --effort high
+datacore worker model add codex-worker my-model --model vendor-model-9 --enable
+datacore worker model remove codex-worker my-model
+```
+
+- `list` prints each configured alias with its family, alias, model and effort. It prints only
+  those four fields.
+- `add <family> <alias> --model <id> [--effort <value>] [--enable]` configures the alias. It does
+  not enable it: the command prints the next step, `datacore worker add <family>@<alias>`. With
+  `--enable` it runs that step for you, for that one name.
+- `remove <family> <alias>` deletes the alias from the file. If the alias is enabled it refuses
+  and tells you to run `datacore worker remove <family>@<alias>` first. It never disables a
+  worker silently.
+
+Every change is built as a complete candidate file next to the real one (same directory, mode
+`600`), checked by the bundle's settings reader, and only then renamed over `worker-models.json`.
+If anything is refused, the existing file is left exactly as it was and no file is created. Refusals
+cover an unknown family, a built-in alias name, a duplicate, an effort value the reader does not
+accept, and a settings file the command cannot parse. The reader decides which effort values are
+valid; this command does not keep its own list.
+
+All three subcommands need the reader at `$ROOT/current/support/worker-models.js`. Without it they
+stop with an error and write nothing. `--enable` follows the normal `worker add` rules, so it
+needs the Datacore stack running to mint the credential for a new alias; if it is not, the alias
+stays configured and you can run `datacore start` and then `datacore worker add <family>@<alias>`.
+
 ### AgY works but cannot report back
 
 The Claude and Codex launchers pass each dispatched worker its own MCP configuration, so the worker

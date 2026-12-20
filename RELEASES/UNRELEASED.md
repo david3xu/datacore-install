@@ -1,5 +1,16 @@
 # Unreleased
 
+## Manage worker model aliases from the command line
+
+`datacore worker model list`, `datacore worker model add <family> <alias> --model <id>
+[--effort <value>] [--enable]` and `datacore worker model remove <family> <alias>` manage the
+aliases in `worker-models.json`, so adding a model no longer means editing JSON by hand. Each change
+is validated by the bundle's settings reader before it replaces the file, and the file is replaced
+atomically with mode `600`; a refusal leaves the existing file untouched. `add` prints the enable step
+(`datacore worker add <family>@<alias>`) and `--enable` runs it. `remove` refuses while the alias
+is enabled. A bundle without `support/worker-models.js` gets a clear error and nothing is written.
+See [Manage model aliases](../docs/CLI-AND-MODELS.md#manage-model-aliases).
+
 ## Worker model aliases
 
 The installer CLI can list and enable aliases from the Local Edition bundle's worker model
