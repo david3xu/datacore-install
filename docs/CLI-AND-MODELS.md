@@ -36,6 +36,28 @@ task.
 `datacore worker add claude` enables one implementation worker and one reviewer for that CLI. The
 family name is what `worker list` prints; the binary is what has to resolve on `PATH`.
 
+### Enable a configured model alias
+
+Custom aliases require a Local Edition bundle that ships the settings reader at
+`$ROOT/current/support/worker-models.js`, where `$ROOT` is the installer root. The reader uses
+`worker-models.json` in the Datacore data directory, or the path set by
+`DATACORE_WORKER_MODELS_PATH` in the bundle's `.env`.
+
+`datacore worker list` and `datacore worker add` without a name show the aliases accepted from
+the file. `datacore worker add <cli|family|family@alias>` takes one name per call. Use
+`family@alias` to select a specific model. Run a separate command for each name.
+
+```bash
+datacore worker add claude-worker@claude-sonnet-6
+datacore worker add agy@gemini-5-pro-high
+```
+
+To disable a worker, use `datacore worker remove <cli|family|family@alias>` with one name per call.
+
+If the bundle lacks the reader or the settings file fails validation, the command reports the
+reason and only enables built-in aliases for known families. Stored credentials for custom
+aliases can be reused once the settings are valid again.
+
 ### AgY works but cannot report back
 
 The Claude and Codex launchers pass each dispatched worker its own MCP configuration, so the worker

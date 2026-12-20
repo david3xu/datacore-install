@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Exercise datacore CLI dispatch guards without starting Docker or services."""
 
+import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -309,6 +311,156 @@ touch "$HOME/colima-socket-ready"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.install_root / ".pre-update-backup").exists())
         self.assertFalse(self.start_marker.exists())
+
+    def worker_models_fixture(self, *, reader=True):
+        if not shutil.which("node"):
+            self.skipTest("Node is required as the isolated Bun-compatible runner")
+        shutil.copyfile(REPO / "lib/worker.sh", self.cli.parent / "lib/worker.sh")
+        data = self.home / "worker data"
+        data.mkdir()
+        support = self.current / "support"
+        support.mkdir()
+        (support / "install-config.js").write_text(
+            'var M=["gpt-6.2-sol"];'
+            'var A={agentFamily:"codex-audit",cli:"codex",modelAliases:M,phases:["audit"]};'
+            'var R={agentFamily:"codex-review",cli:"codex",modelAliases:M,phases:["review"]};'
+        )
+        registry = self.current / "generated/azure-worker-registry.json"
+        registry.parent.mkdir()
+        registry.write_text('{"workers":[]}')
+
+        docker = self.home / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            'case " $* " in\n'
+            "  ' compose version '|*' restart coordinator '*) exit 0 ;;\n"
+            "  *' agent-create --agent-id '*) printf '%s\\n' '{\"token\":\"fixture-token\"}' ;;\n"
+            "  *) exit 99 ;;\n"
+            "esac\n"
+        )
+        if reader:
+            (support / "worker-models.js").write_text(r"""
+const fs = require("node:fs");
+const { join } = require("node:path");
+if (process.argv.slice(2).join(" ") !== "--json" ||
+    !fs.existsSync(join(process.env.DATACORE_LOCAL_BUNDLE_DIR, "support/worker-models.js"))) {
+  throw new Error("worker model settings reader received the wrong arguments");
+}
+const path = process.env.DATACORE_WORKER_MODELS_PATH ||
+  join(process.env.DATACORE_HOME, "worker-models.json");
+const report = { status: "absent", path, additions: [], ignored: [] };
+if (fs.existsSync(path)) {
+  if (fs.statSync(path).mode & 0o020) {
+    report.status = "invalid";
+    report.error = `Worker model settings file ${path} is ignored: it is group-writable. Only built-in model aliases are available.`;
+    process.exitCode = 1;
+  } else {
+    report.status = "loaded";
+    report.additions = JSON.parse(fs.readFileSync(path, "utf8")).models;
+  }
+}
+console.log(JSON.stringify(report));
+""")
+        return data, registry
+
+    def run_worker_models_cli(self, *args, data, override=""):
+        return self.run_cli(
+            "worker", *args, DATACORE_HOME=str(data),
+            DATACORE_WORKER_MODELS_PATH=str(override),
+            DATACORE_LOCAL_BUNDLE_DIR=str(self.home / "other bundle"),
+        )
+
+    def write_worker_models(self, path, mode=0o600):
+        path.write_text(json.dumps({
+            "version": 1,
+            "models": [{"family": "codex-audit", "alias": "gpt-6.3-astra"}],
+        }))
+        path.chmod(mode)
+
+    def test_worker_add_and_list_accept_an_alias_reported_by_the_bundle_reader(self):
+        data, registry = self.worker_models_fixture()
+        self.write_worker_models(data / "worker-models.json")
+        name = "codex-audit@gpt-6.3-astra"
+
+        for args in (("list",), ("add",)):
+            with self.subTest(args=args):
+                listing = self.run_worker_models_cli(*args, data=data)
+                self.assertEqual(listing.returncode, 0, listing.stderr)
+                self.assertIn("worker-models.json", listing.stdout)
+                self.assertIn(name, listing.stdout)
+
+        # Two families share one built-in alias array. A user alias belongs only to its family.
+        other_family = self.run_worker_models_cli("add", "codex-review@gpt-6.3-astra", data=data)
+        self.assertNotEqual(other_family.returncode, 0)
+        self.assertIn("has no model 'gpt-6.3-astra'", other_family.stderr)
+
+        added = self.run_worker_models_cli("add", name, data=data)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertEqual([w["agent_id"] for w in json.loads(registry.read_text())["workers"]], [name])
+        listing = self.run_worker_models_cli("list", data=data)
+        self.assertIn(f"{name}  [audit]", listing.stdout)
+
+    def test_worker_list_uses_the_settings_path_override(self):
+        data, _ = self.worker_models_fixture()
+        override = self.home / "custom model settings.json"
+        self.write_worker_models(override)
+        listing = self.run_worker_models_cli("list", data=data, override=override)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(str(override), listing.stdout)
+        self.assertIn("codex-audit@gpt-6.3-astra", listing.stdout)
+
+    def test_worker_models_fall_back_to_built_ins_when_the_file_is_invalid(self):
+        data, _ = self.worker_models_fixture()
+        self.write_worker_models(data / "worker-models.json", mode=0o620)
+        self.assert_worker_models_built_ins_only(data, "it is group-writable")
+
+    def test_worker_add_reuses_cached_alias_only_while_settings_accept_it(self):
+        data, registry = self.worker_models_fixture()
+        settings = data / "worker-models.json"
+        self.write_worker_models(settings)
+        family = "codex-audit"
+        name = f"{family}@gpt-6.3-astra"
+
+        added = self.run_worker_models_cli("add", name, data=data)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertIn("provisioned 1 credential(s)", added.stdout)
+        removed = self.run_worker_models_cli("remove", family, data=data)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(json.loads(registry.read_text())["workers"], [])
+
+        settings.chmod(0o620)
+        for selector, expected in ((family, [f"{family}@gpt-6.2-sol"]),
+                                   ("codex", [f"{family}@gpt-6.2-sol", "codex-review@gpt-6.2-sol"])):
+            with self.subTest(selector=selector):
+                enabled = self.run_worker_models_cli("add", selector, data=data)
+                self.assertEqual(enabled.returncode, 0, enabled.stderr)
+                self.assertIn("it is group-writable", enabled.stderr)
+                workers = json.loads(registry.read_text())["workers"]
+                self.assertCountEqual([w["agent_id"] for w in workers], expected)
+
+        settings.chmod(0o600)
+        restored = self.run_worker_models_cli("add", name, data=data)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertNotIn("provisioned", restored.stdout)
+        workers = json.loads(registry.read_text())["workers"]
+        self.assertCountEqual([w["agent_id"] for w in workers], [name, "codex-review@gpt-6.2-sol"])
+
+    def test_worker_models_fall_back_to_built_ins_without_a_bundle_reader(self):
+        data, _ = self.worker_models_fixture(reader=False)
+        self.write_worker_models(data / "worker-models.json")
+        self.assert_worker_models_built_ins_only(data, "no worker model settings reader")
+
+    def assert_worker_models_built_ins_only(self, data, reason):
+        listing = self.run_worker_models_cli("list", data=data)
+        self.assertEqual(listing.returncode, 0, listing.stderr)
+        self.assertIn(reason, listing.stderr)
+        self.assertNotIn("gpt-6.3-astra", listing.stdout)
+        added = self.run_worker_models_cli("add", "codex-audit@gpt-6.3-astra", data=data)
+        self.assertNotEqual(added.returncode, 0)
+        self.assertIn(reason, added.stderr)
+        self.assertIn("has no model 'gpt-6.3-astra'. It lists: gpt-6.2-sol", added.stderr)
+        built_in = self.run_worker_models_cli("add", "codex-audit@gpt-6.2-sol", data=data)
+        self.assertEqual(built_in.returncode, 0, built_in.stderr)
 
 
 if __name__ == "__main__":
