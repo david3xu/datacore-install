@@ -576,6 +576,48 @@ function families(path) {
   return out;
 }
 
+// Ask the bundle to resolve and validate the settings just as the host worker bridge does.
+function mergeModelAliases(fams) {
+  const reader = join(BUNDLE_DIR, "support", "worker-models.js");
+  const builtInsOnly = (reason) => console.error(`  ! Built-in model aliases only: ${reason}`);
+  if (!existsSync(reader)) {
+    builtInsOnly(`the bundle has no worker model settings reader at ${reader}.`);
+    return;
+  }
+
+  const result = spawnSync(process.execPath, [reader, "--json"], {
+    encoding: "utf8",
+    env: { ...process.env, DATACORE_LOCAL_BUNDLE_DIR: BUNDLE_DIR },
+  });
+  let report;
+  try {
+    report = JSON.parse(result.stdout || "null");
+    if (report?.status === "invalid" && typeof report.error === "string") {
+      console.error(`  ! ${report.error}`);
+      return;
+    }
+    if (result.status !== 0 || !["loaded", "absent"].includes(report?.status) ||
+        !Array.isArray(report.additions) || !report.additions.every((entry) =>
+          typeof entry?.family === "string" && typeof entry?.alias === "string")) {
+      throw new Error("the bundle worker model settings reader returned an unexpected result.");
+    }
+  } catch (error) {
+    builtInsOnly(result.error?.message || result.stderr?.trim() || error.message);
+    return;
+  }
+  if (report.status === "absent") return;
+
+  const added = [];
+  for (const { family, alias } of report.additions) {
+    const meta = fams.get(family);
+    if (!meta || meta.aliases.includes(alias)) continue;
+    // The minified configuration can reference one built-in array from several families.
+    meta.aliases = [...meta.aliases, alias];
+    added.push(`${family}@${alias}`);
+  }
+  return { path: report.path, added };
+}
+
 // Families the bundle knows about that this install has no token for. The registry generator writes
 // the default profile only, so these exist in the catalog but were never provisioned — enabling one
 // needs a token, which only the installer mints.
@@ -742,6 +784,7 @@ catalogue.workers = catalogue.workers || [];
 }
 
 const fams = families(configPath);
+const modelSettings = cmd === "enable" || cmd === "list" ? mergeModelAliases(fams) : undefined;
 
 if (cmd === "sync") {
   // Executor profiles are a pure function of the registry, but they used to be written only as a
@@ -783,6 +826,10 @@ if (cmd === "list") {
       console.log(`    ${fam}  (${meta.cli || "unknown cli"}, ${aliases})`);
     }
     console.log("  `datacore worker add <name>` provisions one of these for you.");
+  }
+  if (modelSettings?.added.length) {
+    console.log(`  Model aliases from ${modelSettings.path || "worker-models.json"}:`);
+    for (const name of modelSettings.added) console.log(`    ${name}`);
   }
   process.exit(0);
 }
