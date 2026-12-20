@@ -276,6 +276,12 @@ EOF
   worker)
     case "${1:-}" in
       add|remove|prune|sync) with_install_lock worker with_colima start run_lib_script worker.sh "$@" ;;
+      model)
+        case "${2:-}" in
+          add|remove) with_install_lock worker run_lib_script worker.sh "$@" ;;
+          *) run_lib_script worker.sh "$@" ;;
+        esac
+        ;;
       *) run_lib_script worker.sh "$@" ;;
     esac
     ;;

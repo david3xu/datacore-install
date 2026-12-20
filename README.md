@@ -414,7 +414,8 @@ datacore worker list                       # what will be dispatched to
 datacore worker add codex                  # enable a CLI (one worker, one reviewer)
 datacore worker add codex-review@gpt-6-sol # or one exact model
 datacore worker remove agy                 # disable
-datacore worker model list                 # add, remove or list model aliases (docs/CLI-AND-MODELS.md)
+datacore worker model list                 # list configured model IDs (docs/CLI-AND-MODELS.md)
+datacore worker model add codex-worker my-model --effort high
 datacore worker prune                      # refresh available workers; keep your choices
 ```
 
