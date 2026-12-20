@@ -1034,7 +1034,11 @@ if (cmd === "enable" || cmd === "disable") {
       die(`${fam} has no model '${selAlias}'. It lists: ${meta.aliases.join(", ")}`);
     }
   }
-  const pool = catalogue.workers.filter((w) => !isInfra(w) && matches(w) && w.token);
+  // Keep cached credentials. Known families can only enable aliases accepted by the bundle and settings.
+  const pool = catalogue.workers.filter((w) => {
+    const meta = fams.get(familyOf(w));
+    return !isInfra(w) && matches(w) && w.token && (!meta || meta.aliases.includes(w.model_alias));
+  });
   const missing = known.filter(([fam]) => !pool.some((w) => familyOf(w) === fam));
   let made = [];
   if (missing.length) {

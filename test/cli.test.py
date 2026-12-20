@@ -414,6 +414,37 @@ console.log(JSON.stringify(report));
         self.write_worker_models(data / "worker-models.json", mode=0o620)
         self.assert_worker_models_built_ins_only(data, "it is group-writable")
 
+    def test_worker_add_reuses_cached_alias_only_while_settings_accept_it(self):
+        data, registry = self.worker_models_fixture()
+        settings = data / "worker-models.json"
+        self.write_worker_models(settings)
+        family = "codex-audit"
+        name = f"{family}@gpt-6.3-astra"
+
+        added = self.run_worker_models_cli("add", name, data=data)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertIn("provisioned 1 credential(s)", added.stdout)
+        removed = self.run_worker_models_cli("remove", family, data=data)
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertEqual(json.loads(registry.read_text())["workers"], [])
+
+        settings.chmod(0o620)
+        for selector, expected in ((family, [f"{family}@gpt-6.2-sol"]),
+                                   ("codex", [f"{family}@gpt-6.2-sol", "codex-review@gpt-6.2-sol"])):
+            with self.subTest(selector=selector):
+                enabled = self.run_worker_models_cli("add", selector, data=data)
+                self.assertEqual(enabled.returncode, 0, enabled.stderr)
+                self.assertIn("it is group-writable", enabled.stderr)
+                workers = json.loads(registry.read_text())["workers"]
+                self.assertCountEqual([w["agent_id"] for w in workers], expected)
+
+        settings.chmod(0o600)
+        restored = self.run_worker_models_cli("add", name, data=data)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+        self.assertNotIn("provisioned", restored.stdout)
+        workers = json.loads(registry.read_text())["workers"]
+        self.assertCountEqual([w["agent_id"] for w in workers], [name, "codex-review@gpt-6.2-sol"])
+
     def test_worker_models_fall_back_to_built_ins_without_a_bundle_reader(self):
         data, _ = self.worker_models_fixture(reader=False)
         self.write_worker_models(data / "worker-models.json")
