@@ -97,13 +97,16 @@ else:
         # Recreate the bundle-installer boundary: the new bundle replaces the live mirror.
         save(self.mirror, json.loads(self.registry.read_text()))
 
-    def run(self, *args, success=True):
+    def environment(self):
         env = {key: val for key, val in os.environ.items() if not key.startswith(("DATACORE_", "DC_"))}
         env.update(HOME=str(self.home), TMPDIR=str(self.root / "tmp"),
                    PATH=str(self.bin) + ":/usr/bin:/bin:/usr/sbin:/sbin",
                    DATACORE_INSTALL_ROOT=str(self.root), DATACORE_HOME=str(self.data),
                    WORKER_TEST_MINT_LOG=str(self.mint_log))
-        result = subprocess.run(["/bin/sh", str(SCRIPT), *args], env=env, text=True,
+        return env
+
+    def run(self, *args, success=True):
+        result = subprocess.run(["/bin/sh", str(SCRIPT), *args], env=self.environment(), text=True,
                                 capture_output=True, timeout=15)
         if success and result.returncode != 0:
             raise AssertionError(result.stdout + result.stderr)

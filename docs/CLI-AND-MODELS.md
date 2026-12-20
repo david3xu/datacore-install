@@ -40,8 +40,8 @@ family name is what `worker list` prints; the binary is what has to resolve on `
 
 Custom aliases require a Local Edition bundle that ships the settings reader at
 `$ROOT/current/support/worker-models.js`, where `$ROOT` is the installer root. The reader uses
-`worker-models.json` in the Datacore data directory, or the path set by
-`DATACORE_WORKER_MODELS_PATH` in the bundle's `.env`.
+`DATACORE_WORKER_MODELS_PATH` saved in the bundle's `.env` first, then the environment variable
+of the same name, then `worker-models.json` in the Datacore data directory.
 
 `datacore worker list` and `datacore worker add` without a name show the aliases accepted from
 the file. `datacore worker add <cli|family|family@alias>` takes one name per call. Use
@@ -57,6 +57,32 @@ To disable a worker, use `datacore worker remove <cli|family|family@alias>` with
 If the bundle lacks the reader or the settings file fails validation, the command reports the
 reason and only enables built-in aliases for known families. Stored credentials for custom
 aliases can be reused once the settings are valid again.
+
+#### Manage model aliases
+
+`datacore worker model` adds and lists aliases in the active worker model settings.
+The alias is the model ID supplied to the worker CLI.
+
+```bash
+datacore worker model list
+datacore worker model add codex-worker vendor-model-9 --effort high
+datacore worker add codex-worker@vendor-model-9
+```
+
+- `list` shows the family, alias and optional effort for each configured model. The marker
+  `built-in applies` means the bundle's built-in definition takes precedence over that entry.
+- `add <family> <alias> [--effort <value>]` saves the alias and prints the separate command to
+  enable it. Run `datacore worker add <family>@<alias>` when you are ready to enable it.
+
+To drop an alias, first run `datacore worker remove <family>@<alias>` to disable it, then edit the
+active `worker-models.json` (or the configured settings file) and delete the entry from `models`.
+
+`add` uses the install lock. The reader checks a complete candidate file in a temporary directory
+beside the active file before replacing it atomically with mode `600`. A rejected change
+leaves the settings untouched. The bundle determines which aliases and effort values are valid.
+
+Both subcommands need `$ROOT/current/support/worker-models.js`. Editing settings works while
+the Datacore stack is stopped. Enabling a worker can require the running stack to mint a credential.
 
 ### AgY works but cannot report back
 
