@@ -413,8 +413,9 @@ class BridgeLaneTests(unittest.TestCase):
              'modelAliases:MA,defaultModelAlias:"default",inDefaultProfile:false,'
              'phases:["implementation","rework"]};')
 
-    def use_catalogue(self, version_dir):
-        (version_dir / "support" / "install-config.js").write_text(config() + "\n" + self.BLOCK)
+    def use_catalogue(self, version_dir, alias="default"):
+        block = self.BLOCK.replace('"default"', f'"{alias}"')
+        (version_dir / "support" / "install-config.js").write_text(config() + "\n" + block)
 
     def env(self, *lines):
         (self.f.current / ".env").write_text("".join(line + "\n" for line in lines))
@@ -567,6 +568,51 @@ class BridgeLaneTests(unittest.TestCase):
         self.assertNotIn(self.API["agent_id"], self.f.ids())
         self.assertNotIn(self.API["agent_id"],
                          {w["agent_id"] for w in json.loads(self.f.mirror.read_text())["workers"]})
+
+    def test_losing_the_opt_in_names_the_env_cause_not_a_missing_cli(self):
+        self.persist(chosen=[])
+        self.f.version("new", workers=DEFAULT + [self.API])
+        self.use_catalogue(self.f.current)
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}")  # flag removed since the last install
+        result = self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+        out = result.stdout
+        self.assertIn("  ! this update changed which workers are enabled:", out)
+        self.assertIn(
+            f"      - {self.API['agent_id']}   (was enabled; now off: its bundle .env opt-in is missing "
+            "(DATACORE_OPENAI_API_WORKER_ENABLED and a valid DATACORE_OPENAI_API_KEY); "
+            "see docs/CLI-AND-MODELS.md)", out)
+        self.assertNotIn("the CLI is not on PATH", out)
+        self.assertNotIn("worker add", out)  # it cannot turn a bridge lane back on
+        self.assertIn("datacore worker remove <family>", out)
+        self.assertNotIn(self.SECRET, out)
+
+    def test_an_alias_change_with_the_opt_in_active_is_not_blamed_on_the_env(self):
+        renamed = worker("openai-api-worker", "openai-api", "gpt-next", ["implementation", "rework"])
+        self.persist(chosen=[])
+        self.f.version("new", workers=DEFAULT + [renamed])
+        self.use_catalogue(self.f.current, alias="gpt-next")
+        self.enabled_env()  # the opt-in is still satisfied; only the model alias moved
+        out = self.prune().stdout
+        self.assertIn(renamed["agent_id"], self.f.ids())  # the replacement is kept
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+        self.assertIn(f"      + {renamed['agent_id']}   (enabled now; was off)", out)
+        self.assertIn(f"      - {self.API['agent_id']}   (was enabled; now off)", out)
+        self.assertNotIn("opt-in", out)
+        self.assertNotIn(".env", out)
+        self.assertNotIn("the CLI is not on PATH", out)
+        self.assertIn("turn one back on: datacore worker add <id>", out)
+
+    def test_a_missing_cli_still_gets_the_cli_wording_beside_a_lane(self):
+        self.persist(chosen=[])
+        self.f.version("new", workers=DEFAULT + [self.API])
+        self.use_catalogue(self.f.current)
+        self.f.set_clis("muse")  # codex disappears from PATH as well
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}")
+        out = self.prune().stdout
+        self.assertIn("(was enabled; now off: the CLI is not on PATH)", out)
+        self.assertIn("its bundle .env opt-in is missing", out)
+        self.assertIn("turn one back on: datacore worker add <id>", out)
 
     def test_enabled_lane_does_not_disturb_cli_families(self):
         self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")

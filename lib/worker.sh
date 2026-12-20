@@ -1020,6 +1020,7 @@ if (cmd === "prune") {
         for (const id of added) {
           console.log(`      + ${id}   (enabled now; was off)`);
         }
+        const laneOnly = new Set();
         for (const id of removed) {
           const prevW = prevWorkersMap.get(id);
           const fam = (prevW && familyOf(prevW)) || id.split("@")[0];
@@ -1032,14 +1033,25 @@ if (cmd === "prune") {
             reason = "the family is in disabled";
           } else {
             const cli = meta.cli || (prevW && prevW.cli) || ((catalogue.workers.find((w) => w.agent_id === id) || {}).cli);
-            if (cli && !present.has(cli)) {
+            const lane = BRIDGE_LANES.find((l) => l.cli === cli);
+            if (lane && !lanes.has(cli)) {
+              // An in-bridge lane has no CLI to be missing from PATH: it is off because its .env
+              // opt-in is not (or no longer) satisfied. Names the variables, never their values.
+              // A lane whose opt-in is still active was not turned off by it: the identity changed
+              // (a new model alias), and it reports like any other family.
+              reason = `its bundle .env opt-in is missing (${lane.flagVar} and a valid ${lane.keyVar}); see docs/CLI-AND-MODELS.md`;
+              laneOnly.add(id);
+            } else if (cli && !lane && !present.has(cli)) {
               reason = "the CLI is not on PATH";
             }
           }
           const suffix = reason ? `: ${reason}` : "";
           console.log(`      - ${id}   (was enabled; now off${suffix})`);
         }
-        console.log("    keep a worker off for good: datacore worker remove <family>; turn one back on: datacore worker add <id>");
+        // `worker add` cannot turn an in-bridge lane back on, so it is not offered for one.
+        const onlyLanes = removed.length > 0 && removed.every((id) => laneOnly.has(id));
+        console.log("    keep a worker off for good: datacore worker remove <family>" +
+          (onlyLanes ? "" : "; turn one back on: datacore worker add <id>"));
       }
       writeTransition(priorReal, currentReal);
     }
@@ -1300,7 +1312,9 @@ Subcommands:
   list             show the workers the runtime will dispatch to
   remove <name>    disable a worker, including a saved choice whose CLI is absent
   prune            refresh the lean default plus your explicit choices, preserving
-                   selected models; only installed CLIs are enabled
+                   selected models; only installed CLIs are enabled. The
+                   openai-api lane runs in the bridge and stays on while its
+                   .env opt-in is set (see docs/CLI-AND-MODELS.md)
   sync             regenerate the Coordinator's executor profiles from the
                    registry. The installer runs this for you; run it yourself
                    if `datacore doctor` reports executor_config:file_present
