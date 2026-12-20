@@ -10,8 +10,7 @@ them until its published assets actually carry them.
 
 - Installer vX.Y.Z ships bundle X.Y.Z, and `make-release.sh` enforces it.
 - In the release-cut PR, the release manager updates `PINNED_RELEASE` and the README's tagged
-  install URLs, then stages the matching bundle and installer assets. For this cut, update them
-  together to v0.1.97.
+  install URLs together to `vX.Y.Z`, then stages the matching bundle and installer assets.
 - A helper-only fix still requires cutting a bundle with the same number.
 - 0.1.84–0.1.87 were skipped when the streams were aligned at 0.1.88.
 
