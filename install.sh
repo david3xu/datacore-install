@@ -327,10 +327,22 @@ $(sed -n 's/^[0-9a-f]* \{1,2\}/       /p' "$TMP/SHA256SUMS")"
   fi
 }
 
+# Extract X.Y.Z from a bundle directory basename (bare, W2a build id, legacy
+# 8-character staged reinstall suffix, or a W2a name with a staged suffix).
+bundle_release_version() {
+  case "${1:-}" in
+    */*|*'
+'*) return 0 ;;
+  esac
+  printf '%s\n' "${1:-}" |
+    LC_ALL=C sed -nE 's/^datacore-local-edition-([0-9]+\.[0-9]+\.[0-9]+)(-[0-9a-f]{12}-[0-9]{8}T[0-9]{6}Z)?(-[[:alnum:]]{8})?$/\1/p'
+}
+
 require_startup_gate() {
   if [ "$TARGET_SUPPORTS_STARTUP_GATE" = 0 ]; then
     _target_name=${BUNDLE_DIR##*/}
-    _target_release=${_target_name#datacore-local-edition-}
+    _target_release=$(bundle_release_version "$_target_name")
+    [ -n "$_target_release" ] || _target_release=${_target_name#datacore-local-edition-}
     die "Cannot install $_target_name: the target bundle does not support the Startup callback." \
         "Use the installer from the matching release tag (v$_target_release)."
   fi
@@ -442,9 +454,8 @@ prepare_pending_update() {
 
 require_fix_forward_version() {
   [ -n "$UPDATE_RETRY_FLOOR" ] || return 0
-  # The staged directory can have an eight-character suffix on a reinstall.
-  _floor=$(printf '%s\n' "${UPDATE_RETRY_FLOOR##*/}" | sed -nE 's/^datacore-local-edition-([0-9]+\.[0-9]+\.[0-9]+)(-[[:alnum:]]{8})?$/\1/p')
-  _retry=$(printf '%s\n' "${BUNDLE_DIR##*/}" | sed -nE 's/^datacore-local-edition-([0-9]+\.[0-9]+\.[0-9]+)$/\1/p')
+  _floor=$(bundle_release_version "${UPDATE_RETRY_FLOOR##*/}")
+  _retry=$(bundle_release_version "${BUNDLE_DIR##*/}")
   [ -n "$_floor" ] && [ -n "$_retry" ] &&
     awk -v floor="$_floor" -v retry="$_retry" 'BEGIN {
       split(floor, old, "."); split(retry, new, ".");

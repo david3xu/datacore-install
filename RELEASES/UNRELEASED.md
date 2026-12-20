@@ -1,5 +1,14 @@
 # Unreleased
 
+## Fix-forward retries accept build-id bundle names
+
+After a candidate-started update failure (`[update_failed_after_start]`), `datacore update` now
+extracts the `X.Y.Z` release version from bundle directories that carry a W2a build-id suffix
+(`datacore-local-edition-<version>-<12-hex commit>-<UTC build time>`), as well as legacy bare and
+8-character staged reinstall names (and build-id names with a staged reinstall suffix). Retrying
+with the same release (including a different build id) or a newer release succeeds, while an older
+release is still refused with `[update_requires_fix_forward]`.
+
 ## Manage worker model aliases from the command line
 
 `datacore worker model list` shows all configured model aliases, including entries shadowed by
