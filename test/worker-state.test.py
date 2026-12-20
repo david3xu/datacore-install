@@ -393,5 +393,186 @@ class WorkerStateTests(unittest.TestCase):
         self.assertEqual(marker["current"], str((self.f.root / "versions" / "new").resolve()))
 
 
+@unittest.skipUnless(NODE, "Node is required as the isolated Bun-compatible runner")
+class BridgeLaneTests(unittest.TestCase):
+    """An in-bridge lane (cli `openai-api`, no binary) is kept by prune only when it is enabled."""
+    API = worker("openai-api-worker", "openai-api", "default", ["implementation", "rework"])
+    SECRET = "sk-fixture-bridge-lane-secret"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="datacore-worker-test-")
+        self.addCleanup(self.temp.cleanup)
+        self.f = Fixture(Path(self.temp.name))
+        self.f.version("old", workers=DEFAULT + [self.API])
+        self.use_catalogue(self.f.current)
+
+    # The upstream catalogue's shape for this family (ai-worker-catalog/workers.ts): cli
+    # `openai-api`, NOT in the default profile. A fixture that says inDefaultProfile:true hides the
+    # production case, where only the key and the enable flag opt the lane in.
+    BLOCK = ('var MA=["default"];var FA={agentFamily:"openai-api-worker",cli:"openai-api",'
+             'modelAliases:MA,defaultModelAlias:"default",inDefaultProfile:false,'
+             'phases:["implementation","rework"]};')
+
+    def use_catalogue(self, version_dir):
+        (version_dir / "support" / "install-config.js").write_text(config() + "\n" + self.BLOCK)
+
+    def env(self, *lines):
+        (self.f.current / ".env").write_text("".join(line + "\n" for line in lines))
+
+    def enabled_env(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+
+    def persist(self, chosen=(), disabled=()):
+        """Write the choices file an earlier install left behind."""
+        save(self.f.state, {"version": 1, "chosen": list(chosen), "disabled": list(disabled),
+                            "selected": {}, "identities": []})
+
+    def in_all_registries(self):
+        mirror = {w["agent_id"] for w in json.loads(self.f.mirror.read_text())["workers"]}
+        return self.API["agent_id"] in self.f.ids() and self.API["agent_id"] in mirror
+
+    def prune(self):
+        result = self.f.run("prune")
+        self.assertNotIn(self.SECRET, result.stdout + result.stderr)
+        return result
+
+    def test_enabled_lane_with_key_survives_prune_without_leaking_the_key(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertIn(self.API["agent_id"], self.f.ids())
+        written = "".join(p.read_text() for p in self.f.data.rglob("*") if p.is_file())
+        self.assertNotIn(self.SECRET, written)
+
+    def test_lane_is_pruned_without_the_enable_flag(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_flag_is_not_exactly_one(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=0")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_key_is_empty(self):
+        self.env("DATACORE_OPENAI_API_KEY=", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_key_is_absent(self):
+        self.env("DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_lane_is_pruned_when_the_key_name_is_misspelled(self):
+        self.env(f"DATACORE_OPENAI_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    # --- the production case: non-default family, persisted choices that do not name it ---------
+
+    def test_opt_in_survives_with_an_empty_persisted_choice_list(self):
+        self.persist(chosen=[])
+        self.enabled_env()
+        self.prune()
+        self.assertTrue(self.in_all_registries())
+        self.assertNotIn("openai-api-worker", self.f.choices()["chosen"])  # env opt-in is not recorded
+
+    def test_opt_in_survives_with_a_matching_explicit_choice(self):
+        self.persist(chosen=["openai-api-worker"])
+        self.enabled_env()
+        self.prune()
+        self.assertTrue(self.in_all_registries())
+
+    def test_opt_in_survives_an_upgrade_onto_a_remade_bundle(self):
+        self.persist(chosen=[])
+        self.f.version("new", workers=DEFAULT + [self.API])
+        self.use_catalogue(self.f.current)
+        self.enabled_env()
+        self.prune()
+        self.assertTrue(self.in_all_registries())
+        self.f.version("newer", workers=DEFAULT + [self.API])  # and again on the next one
+        self.use_catalogue(self.f.current)
+        self.enabled_env()
+        self.prune()
+        self.assertTrue(self.in_all_registries())
+
+    def test_opt_in_without_a_choices_file_survives_migration(self):
+        self.enabled_env()
+        self.prune()
+        self.assertTrue(self.in_all_registries())
+
+    def test_explicit_disable_beats_the_env_opt_in(self):
+        self.persist(chosen=[], disabled=["openai-api-worker"])
+        self.enabled_env()
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_removing_the_opt_in_turns_the_lane_off_again(self):
+        self.persist(chosen=[])
+        self.enabled_env()
+        self.prune()
+        self.assertTrue(self.in_all_registries())
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}")
+        self.f.version("new", workers=DEFAULT + [self.API])
+        self.use_catalogue(self.f.current)
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    # --- the .env is read the way the bundle reads it ------------------------------------------
+
+    def test_env_forms_the_bundle_accepts_are_accepted(self):
+        for lines in (
+            (f"export DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", 'DATACORE_OPENAI_API_WORKER_ENABLED="1"'),
+            (f"DATACORE_OPENAI_API_KEY='{self.SECRET}'", "DATACORE_OPENAI_API_WORKER_ENABLED='1' # on"),
+            (f'DATACORE_OPENAI_API_KEY="{self.SECRET}"', "export DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+            ("DATACORE_OPENAI_API_WORKER_ENABLED=0", f"DATACORE_OPENAI_API_KEY={self.SECRET}",
+             "DATACORE_OPENAI_API_WORKER_ENABLED=1"),  # last assignment wins
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", 'DATACORE_OPENAI_API_WORKER_ENABLED=" 1 "'),
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=' 1 '"),
+        ):
+            with self.subTest(lines=[l.replace(self.SECRET, "<key>") for l in lines]):
+                self.persist(chosen=[])
+                self.f.version(f"v{abs(hash(lines))}", workers=DEFAULT + [self.API])
+                self.use_catalogue(self.f.current)
+                self.env(*lines)
+                self.prune()
+                self.assertTrue(self.in_all_registries())
+
+    def test_env_forms_the_bundle_rejects_are_rejected(self):
+        for lines in (
+            ('DATACORE_OPENAI_API_KEY=""', "DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+            ("DATACORE_OPENAI_API_KEY=''", "DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+            ("DATACORE_OPENAI_API_KEY=   ", "DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+            ("DATACORE_OPENAI_API_KEY=sk-has space", "DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", 'DATACORE_OPENAI_API_WORKER_ENABLED=""'),
+            (f"DATACORE_OPENAI_API_KEY={self.SECRET}", 'DATACORE_OPENAI_API_WORKER_ENABLED="0"'),
+            (f"# DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1"),
+        ):
+            with self.subTest(lines=[l.replace(self.SECRET, "<key>") for l in lines]):
+                self.persist(chosen=[])
+                self.f.version(f"v{abs(hash(lines))}", workers=DEFAULT + [self.API])
+                self.use_catalogue(self.f.current)
+                self.env(*lines)
+                self.prune()
+                self.assertNotIn(self.API["agent_id"], self.f.ids())
+
+    def test_quoted_empty_key_does_not_keep_a_worker_recovered_from_the_previous_bundle(self):
+        self.persist(chosen=["openai-api-worker"])  # explicit choice and an old registry that has it
+        self.f.version("new", workers=DEFAULT + [self.API])
+        self.use_catalogue(self.f.current)
+        self.env('DATACORE_OPENAI_API_KEY=""', "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertNotIn(self.API["agent_id"], self.f.ids())
+        self.assertNotIn(self.API["agent_id"],
+                         {w["agent_id"] for w in json.loads(self.f.mirror.read_text())["workers"]})
+
+    def test_enabled_lane_does_not_disturb_cli_families(self):
+        self.env(f"DATACORE_OPENAI_API_KEY={self.SECRET}", "DATACORE_OPENAI_API_WORKER_ENABLED=1")
+        self.prune()
+        self.assertTrue({w["agent_id"] for w in DEFAULT} <= self.f.ids())
+
+
 if __name__ == "__main__":
     unittest.main()
