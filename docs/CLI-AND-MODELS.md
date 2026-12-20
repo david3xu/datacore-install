@@ -60,28 +60,28 @@ aliases can be reused once the settings are valid again.
 
 #### Manage model aliases
 
-`datacore worker model` adds, removes and lists aliases in the active worker model settings.
+`datacore worker model` adds and lists aliases in the active worker model settings.
 The alias is the model ID supplied to the worker CLI.
 
 ```bash
 datacore worker model list
 datacore worker model add codex-worker vendor-model-9 --effort high
 datacore worker add codex-worker@vendor-model-9
-datacore worker remove codex-worker@vendor-model-9
-datacore worker model remove codex-worker vendor-model-9
 ```
 
-- `list` shows the family, alias and optional effort for each configured model.
+- `list` shows the family, alias and optional effort for each configured model. The marker
+  `built-in applies` means the bundle's built-in definition takes precedence over that entry.
 - `add <family> <alias> [--effort <value>]` saves the alias and prints the separate command to
   enable it. Run `datacore worker add <family>@<alias>` when you are ready to enable it.
-- `remove <family> <alias>` deletes the alias from the settings. For an enabled alias, first run
-  `datacore worker remove <family>@<alias>`.
 
-Changes use the install lock. The reader checks a complete candidate file in a temporary directory beside the
-active file before it replaces the active file atomically with mode `600`. A rejected change
+To drop an alias, first run `datacore worker remove <family>@<alias>` to disable it, then edit the
+active `worker-models.json` (or the configured settings file) and delete the entry from `models`.
+
+`add` uses the install lock. The reader checks a complete candidate file in a temporary directory
+beside the active file before replacing it atomically with mode `600`. A rejected change
 leaves the settings untouched. The bundle determines which aliases and effort values are valid.
 
-All three subcommands need `$ROOT/current/support/worker-models.js`. Editing settings works while
+Both subcommands need `$ROOT/current/support/worker-models.js`. Editing settings works while
 the Datacore stack is stopped. Enabling a worker can require the running stack to mint a credential.
 
 ### AgY works but cannot report back

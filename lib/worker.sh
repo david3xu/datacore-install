@@ -1,7 +1,7 @@
 #!/bin/sh
 # Datacore worker management — enable, list and disable the AI workers the runtime dispatches to.
 #
-# Usage: datacore worker add [name] | list | remove <name> | prune | model list|add|remove
+# Usage: datacore worker add [name] | list | remove <name> | prune | model list|add
 #
 # A worker here is an entry in the bundle's generated worker registry. That registry is the only
 # list the host worker bridge reads, so enabling a worker means putting it there and disabling one
@@ -748,7 +748,7 @@ function replaceModelSettings(target, models, added) {
     if (report.status !== "loaded") {
       throw new Error(report.error || "the staged settings file did not load.");
     }
-    if (added && !report.additions.some(({ family, alias }) => family === added.family && alias === added.alias)) {
+    if (!report.additions.some(({ family, alias }) => family === added.family && alias === added.alias)) {
       throw new Error(`'${added.alias}' is already a built-in model alias of ${added.family}.`);
     }
     renameSync(candidate, target);
@@ -766,13 +766,17 @@ function modelCommand(op, family, alias, effort) {
   }
 
   if (op === "list") {
-    if (!active.additions.length) {
+    if (!active.additions.length && !active.ignored.length) {
       console.log(`  No model aliases configured (${target}).`);
       console.log("  Add one:  datacore worker model add <family> <alias>");
       return;
     }
-    const head = ["FAMILY", "ALIAS", "EFFORT"];
-    const rows = active.additions.map((entry) => [entry.family, entry.alias, entry.effort ?? "-"]);
+    const head = ["FAMILY", "ALIAS", "EFFORT", ""];
+    const rowFor = ({ family, alias, effort }, marker = "") => [family, alias, effort ?? "-", marker];
+    const rows = [
+      ...active.additions.map((entry) => rowFor(entry)),
+      ...active.ignored.map((entry) => rowFor(entry, "built-in applies")),
+    ];
     const widths = head.map((cell, i) => Math.max(cell.length, ...rows.map((row) => row[i].length)));
     console.log(`Model aliases from ${target}:`);
     for (const row of [head, ...rows]) {
@@ -783,29 +787,19 @@ function modelCommand(op, family, alias, effort) {
 
   // The reader returns the entire validated configuration, including entries shadowed by built-ins.
   const models = [...active.additions, ...active.ignored];
-  const matches = (entry) => entry.family === family && entry.alias === alias;
   const id = `${family}@${alias}`;
-  let added;
-  if (op === "add") {
-    const fams = families(configPath);
-    const meta = fams.get(family);
-    if (!meta) throw new Error(`'${family}' is not a worker family this bundle knows.`);
-    if (meta.aliases.includes(alias)) throw new Error(`'${alias}' is already a built-in model alias of ${family}.`);
-    if (models.some(matches)) throw new Error(`${id} is already configured.`);
-    added = { family, alias };
-    if (effort !== undefined) added.effort = effort;
-    models.push(added);
-  } else {
-    if (!models.some(matches)) throw new Error(`${id} is not a configured model alias. Run: datacore worker model list`);
-    const state = readState();
-    const workers = read(registryPath).workers || [];
-    if (workers.some((worker) => worker.agent_id === id) || state?.selected?.[family] === id) {
-      throw new Error(`${id} is enabled. Disable it first with: datacore worker remove ${id}`);
-    }
+  const fams = families(configPath);
+  const meta = fams.get(family);
+  if (!meta) throw new Error(`'${family}' is not a worker family this bundle knows.`);
+  if (meta.aliases.includes(alias)) throw new Error(`'${alias}' is already a built-in model alias of ${family}.`);
+  if (models.some((entry) => entry.family === family && entry.alias === alias)) {
+    throw new Error(`${id} is already configured.`);
   }
-
-  replaceModelSettings(target, added ? models : models.filter((entry) => !matches(entry)), added);
-  console.log(`  ${op === "add" ? "added" : "removed"} model alias ${id} (${target})`);
+  const added = { family, alias };
+  if (effort !== undefined) added.effort = effort;
+  models.push(added);
+  replaceModelSettings(target, models, added);
+  console.log(`  added model alias ${id} (${target})`);
 }
 
 if (cmd === "model") {
@@ -1387,15 +1381,14 @@ cmd_remove() {
 
 # ---------------------------------------------------------------- subcommand: model
 
-# Manage the model aliases in the bundle's worker model settings file. A new alias is not enabled
-# until `worker add family@alias`; removing one never disables anything on its own.
+# List and add model aliases in the bundle's settings file. Use `worker add family@alias`
+# separately to enable an alias.
 model_usage() {
   cat >&2 <<'EOF'
 Usage: datacore worker model <subcommand>
 
   list                                   show configured model aliases
   add <family> <alias> [--effort <value>]  configure a model ID as an alias
-  remove <family> <alias>                delete an alias that is not enabled
 EOF
   exit 2
 }
@@ -1429,10 +1422,8 @@ cmd_model() {
       [ -n "$_fam" ] && [ -n "$_alias" ] || model_usage
       registry_tool model add "$_fam" "$_alias" ${_effort:+"$_effort"} || exit $?
       say "  Enable it:  datacore worker add $_fam@$_alias" ;;
-    remove)
-      [ $# -eq 2 ] || model_usage
-      registry_tool model remove "$1" "$2" ;;
-    *) model_usage ;;
+    '') model_usage ;;
+    *) printf 'Unknown subcommand: %s\n' "$_op" >&2; model_usage ;;
   esac
 }
 
@@ -1467,13 +1458,11 @@ Subcommands:
                    selected models; only installed CLIs are enabled. The
                    openai-api lane runs in the bridge and stays on while its
                    .env opt-in is set (see docs/CLI-AND-MODELS.md)
-  model list|add|remove
+  model list|add
                    manage model aliases in the bundle's worker model settings:
                      model list
                      model add <family> <alias> [--effort <value>]
-                     model remove <family> <alias>
                    Enable an alias with `worker add <family>@<alias>`.
-                   Disable an enabled alias before removing it here.
   sync             regenerate the Coordinator's executor profiles from the
                    registry. The installer runs this for you; run it yourself
                    if `datacore doctor` reports executor_config:file_present

@@ -178,26 +178,36 @@ class WorkerModelTests(unittest.TestCase):
 
     def test_list_shows_family_alias_and_effort(self):
         self.write_settings([{"family": FAMILY, "alias": ALIAS, "effort": "low"},
+                             {"family": FAMILY, "alias": "alternate", "effort": "high"},
                              {"family": "codex-review", "alias": "plain"}])
         _, *rows = self.model("list").stdout.splitlines()
         self.assertEqual([line.split() for line in rows], [
             ["FAMILY", "ALIAS", "EFFORT"], [FAMILY, ALIAS, "low"], ["codex-review", "plain", "-"],
+            [FAMILY, "alternate", "high", "built-in", "applies"],
         ])
+
+    def test_list_with_only_a_shadowed_alias_shows_the_entry(self):
+        self.write_settings([{"family": FAMILY, "alias": "alternate"}])
+        output = self.model("list").stdout
+        self.assertNotIn("No model aliases configured", output)
+        self.assertEqual(output.splitlines()[-1].split(), [FAMILY, "alternate", "-", "built-in", "applies"])
 
     def test_list_with_no_file_says_so(self):
         self.assertIn("No model aliases configured", self.model("list").stdout)
 
-    def test_remove_atomically_keeps_other_aliases(self):
-        other = {"family": "codex-review", "alias": "keep"}
-        self.write_settings([{"family": FAMILY, "alias": ALIAS}, other], mode=0o640)
+    def test_remove_is_unknown_and_leaves_settings_untouched(self):
+        self.write_settings([{"family": FAMILY, "alias": ALIAS}], mode=0o640)
+        before = self.settings.read_bytes()
         old_inode = self.settings.stat().st_ino
-        self.model("remove", FAMILY, ALIAS)
-        self.assertEqual(json.loads(self.settings.read_text())["models"], [other])
-        self.assertNotEqual(self.settings.stat().st_ino, old_inode)
-        self.assertEqual(modes(self.settings), 0o600)
-        self.assert_no_staged_files()
+        result = self.model("remove", FAMILY, ALIAS, success=False)
+        self.assertEqual(result.returncode, 2)
+        self.assert_refused(result, "Unknown subcommand: remove")
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertEqual(self.settings.stat().st_ino, old_inode)
+        self.assertEqual(modes(self.settings), 0o640)
+        self.assertFalse(self.log.exists())
 
-    def test_saved_path_takes_priority_for_add_list_and_remove(self):
+    def test_saved_path_takes_priority_for_add_and_list(self):
         saved = self.f.root / "custom data" / "saved models.json"
         override = self.f.root / "other models.json"
         (self.f.current / ".env").write_text(f"DATACORE_WORKER_MODELS_PATH={saved}\n")
@@ -205,8 +215,6 @@ class WorkerModelTests(unittest.TestCase):
         self.model("add", FAMILY, ALIAS, **env)
         self.assertIn(f"Model aliases from {saved}", self.model("list", **env).stdout)
         self.assertEqual(json.loads(saved.read_text())["models"], [{"family": FAMILY, "alias": ALIAS}])
-        self.model("remove", FAMILY, ALIAS, **env)
-        self.assertEqual(json.loads(saved.read_text())["models"], [])
         self.assertFalse(override.exists())
         self.assertFalse(self.settings.exists())
 
@@ -217,20 +225,15 @@ class WorkerModelTests(unittest.TestCase):
         self.assertIn(f"Model aliases from {override}", self.model("list", **env).stdout)
         self.assertFalse(self.settings.exists())
 
-    def test_validation_of_a_different_path_is_refused_for_both_mutations(self):
+    def test_add_refuses_validation_of_a_different_path(self):
         other = self.f.root / "other models.json"
         self.write_settings([{"family": FAMILY, "alias": ALIAS}])
         before = self.settings.read_bytes()
-        # Each change would appear to have taken effect if we believed the other file's report.
-        for op, alias, other_models in (
-            ("add", "new-model", [{"family": FAMILY, "alias": "new-model"}]),
-            ("remove", ALIAS, []),
-        ):
-            with self.subTest(op=op):
-                self.write_settings(other_models, path=other)
-                result = self.model(op, FAMILY, alias, success=False, STUB_READER_STAGE_PATH=str(other))
-                self.assert_refused(result, "did not validate the staged settings file")
-                self.assertEqual(self.settings.read_bytes(), before)
+        # The add would appear to have taken effect if we believed the other file's report.
+        self.write_settings([{"family": FAMILY, "alias": "new-model"}], path=other)
+        result = self.model("add", FAMILY, "new-model", success=False, STUB_READER_STAGE_PATH=str(other))
+        self.assert_refused(result, "did not validate the staged settings file")
+        self.assertEqual(self.settings.read_bytes(), before)
 
     def test_overlapping_adds_use_install_lock_and_list_remains_unlocked(self):
         marker = self.f.root / "validating"
@@ -245,10 +248,9 @@ class WorkerModelTests(unittest.TestCase):
                     first.result()
                 self.assertTrue(marker.exists(), "the first add did not reach candidate validation")
                 self.assertTrue((self.f.root / ".install-lock").is_dir())
-                for op, alias in (("add", "another"), ("remove", ALIAS)):
-                    overlap = self.model(op, FAMILY, alias, success=False)
-                    self.assertNotEqual(overlap.returncode, 0, overlap.stdout)
-                    self.assertIn("[install_busy]", overlap.stderr)
+                overlap = self.model("add", FAMILY, "another", success=False)
+                self.assertNotEqual(overlap.returncode, 0, overlap.stdout)
+                self.assertIn("[install_busy]", overlap.stderr)
                 self.assertIn("No model aliases configured", self.model("list").stdout)
                 self.assertFalse(self.settings.exists())
             finally:
@@ -272,7 +274,6 @@ class WorkerModelTests(unittest.TestCase):
             (("add", FAMILY, "other", "--model=m"), "Unknown option"),
             (("add", FAMILY, "other", "--enable"), "Unknown option"),
             (("add", FAMILY, "other", "--effort="), "--effort needs a value"),
-            (("remove", FAMILY, "never-added"), "not a configured model alias"),
         ]
         for args, needle in cases:
             with self.subTest(args=args):
@@ -294,23 +295,10 @@ class WorkerModelTests(unittest.TestCase):
     def test_unknown_key_in_existing_settings_is_refused(self):
         self.write_settings([{"family": FAMILY, "alias": ALIAS, "model": "old-format"}])
         before = self.settings.read_bytes()
-        for args in (("list",), ("add", FAMILY, "another"), ("remove", FAMILY, ALIAS)):
+        for args in (("list",), ("add", FAMILY, "another")):
             with self.subTest(args=args):
                 self.assert_refused(self.model(*args, success=False), 'unknown key "model"')
                 self.assertEqual(self.settings.read_bytes(), before)
-
-    def test_remove_of_an_enabled_alias_is_refused_with_a_hint(self):
-        self.model("add", FAMILY, ALIAS)
-        self.f.run("add", f"{FAMILY}@{ALIAS}")
-        self.assertIn(f"{FAMILY}@{ALIAS}", self.f.ids())
-        before = self.settings.read_bytes()
-        result = self.model("remove", FAMILY, ALIAS, success=False)
-        self.assert_refused(result, "is enabled", f"datacore worker remove {FAMILY}@{ALIAS}")
-        self.assertEqual(self.settings.read_bytes(), before)
-        self.assertIn(f"{FAMILY}@{ALIAS}", self.f.ids())
-        self.f.run("remove", f"{FAMILY}@{ALIAS}")
-        self.model("remove", FAMILY, ALIAS)
-        self.assertEqual(json.loads(self.settings.read_text())["models"], [])
 
     def test_missing_reader_is_a_clear_error_and_writes_nothing(self):
         self.reader.unlink()
@@ -318,13 +306,9 @@ class WorkerModelTests(unittest.TestCase):
             with self.subTest(args=args):
                 self.assert_refused(self.model(*args, success=False), "no worker model settings reader")
                 self.assertFalse(self.settings.exists())
-        self.write_settings([{"family": FAMILY, "alias": ALIAS}])
-        before = self.settings.read_bytes()
-        self.assert_refused(self.model("remove", FAMILY, ALIAS, success=False), "no worker model settings reader")
-        self.assertEqual(self.settings.read_bytes(), before)
 
     def test_usage_errors(self):
-        for args in ((), ("frobnicate",), ("remove", FAMILY), ("list", "extra")):
+        for args in ((), ("frobnicate",), ("list", "extra")):
             with self.subTest(args=args):
                 result = self.model(*args, success=False)
                 self.assertEqual(result.returncode, 2)

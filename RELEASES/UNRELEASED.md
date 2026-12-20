@@ -2,12 +2,14 @@
 
 ## Manage worker model aliases from the command line
 
-`datacore worker model list`, `datacore worker model add <family> <alias> [--effort <value>]`
-and `datacore worker model remove <family> <alias>` manage aliases in the active worker model
-settings file. The alias is the model ID. Changes use the install lock and the bundle's settings
-reader validates the staged file before it atomically replaces the active file with mode `600`.
+`datacore worker model list` shows all configured model aliases, including entries shadowed by
+built-ins. `datacore worker model add <family> <alias> [--effort <value>]` saves an alias in the
+active worker model settings file. The alias is the model ID. `add` uses the install lock and the
+bundle's settings reader validates the staged file before it atomically replaces the active file
+with mode `600`.
 `add` prints the separate command to enable the alias, `datacore worker add <family>@<alias>`.
-Disable an enabled alias before removing it from the settings.
+`datacore worker model remove` is deferred. Disable the worker before editing the settings file
+to drop the alias.
 See [Manage model aliases](../docs/CLI-AND-MODELS.md#manage-model-aliases).
 
 ## Worker model aliases
