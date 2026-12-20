@@ -16,4 +16,6 @@ bundle `.env` (`DATACORE_OPENAI_API_WORKER_ENABLED=1` plus a valid `DATACORE_OPE
 `.env` is parsed like the bundle parses it and the key value is never read out; with the opt-in unset
 the lane is still pruned. When that opt-in is later removed, the update summary says the lane's bundle
 `.env` opt-in is missing instead of "the CLI is not on PATH", and no longer suggests
-`datacore worker add` for it.
+`datacore worker add` for it. That wording is used only when the opt-in is actually missing: if the
+opt-in is still set and an update just changes the lane's model alias, the summary reports the
+replacement like any other family.

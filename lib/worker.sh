@@ -1034,12 +1034,14 @@ if (cmd === "prune") {
           } else {
             const cli = meta.cli || (prevW && prevW.cli) || ((catalogue.workers.find((w) => w.agent_id === id) || {}).cli);
             const lane = BRIDGE_LANES.find((l) => l.cli === cli);
-            if (lane) {
+            if (lane && !lanes.has(cli)) {
               // An in-bridge lane has no CLI to be missing from PATH: it is off because its .env
               // opt-in is not (or no longer) satisfied. Names the variables, never their values.
+              // A lane whose opt-in is still active was not turned off by it: the identity changed
+              // (a new model alias), and it reports like any other family.
               reason = `its bundle .env opt-in is missing (${lane.flagVar} and a valid ${lane.keyVar}); see docs/CLI-AND-MODELS.md`;
               laneOnly.add(id);
-            } else if (cli && !present.has(cli)) {
+            } else if (cli && !lane && !present.has(cli)) {
               reason = "the CLI is not on PATH";
             }
           }
